@@ -107,7 +107,7 @@ final class NSMenuItem { var representedObject: Any? }
     func profiles() -> [(label: String, url: URL)] { orphanProfiles() }
 ''' + menu_body + "\n" + removal_body + "\n" + column_removal_body + "\n}\n")
         cls.executable = compile_fixture(cls.build.name, "Authentication", [
-            "Model/Models.swift", "Model/Account.swift", "Core/JWT.swift",
+            "Model/Models.swift", "Model/Account.swift", "Core/JWT.swift", "Core/AccountDiscovery.swift",
             *(["Core/StorageLock$Claude.swift"] if (SOURCES / "Core/StorageLock$Claude.swift").exists() else []),
             *(["Core/AuthStorage$Codex.swift"] if (SOURCES / "Core/AuthStorage$Codex.swift").exists() else []),
             "Core/AuthSwap$Codex.swift", "Core/AccountRemoval.swift",
@@ -1093,8 +1093,11 @@ final class NSMenuItem { var representedObject: Any? }
     def test_profile_settings_preserve_current_values_and_user_edits(self):
         self.check_scenario("profile-settings-existing")
 
-    def test_profile_settings_preserve_both_owners_of_legacy_collision(self):
+    def test_profile_settings_preserve_current_owner_of_legacy_collision(self):
         self.check_scenario("profile-settings-collision")
+
+    def test_profile_settings_preserve_current_owner_even_with_missing_profile(self):
+        self.check_scenario("profile-settings-offline-owner")
 
     def test_profile_settings_do_not_cascade_through_nested_prefixes(self):
         self.check_scenario("profile-settings-nested")

@@ -546,8 +546,36 @@ struct AuthStorage$Codex {
         mode != .file || keyringStatus() == errSecItemNotFound
     }
 
-    func loginSelection(forDiscovery: Bool = false) -> LoginSelection? {
-        if mode.usesKeyring, keyringStatus(forDiscovery: forDiscovery) == errSecSuccess { return .keyring }
+    func loginSelection() -> LoginSelection? {
+        if mode.usesKeyring, keyringStatus() == errSecSuccess { return .keyring }
+        return fileLoginSelection()
+    }
+
+    enum DiscoveryLogin {
+        case present(LoginSelection)
+        case absent
+        case unavailable
+        case fallbackWhileKeyringUnavailable(LoginSelection)
+    }
+
+    func discoverLogin() -> DiscoveryLogin {
+        if mode.usesKeyring {
+            switch keyringStatus(forDiscovery: true) {
+            case errSecSuccess: return .present(.keyring)
+            case errSecItemNotFound: break
+            default:
+                // Native auto mode can still use a readable file. Preserve
+                // the distinction from a confirmed absence of the Keychain item.
+                if let fallback = fileLoginSelection(), case .file(.some) = fallback {
+                    return .fallbackWhileKeyringUnavailable(fallback)
+                }
+                return .unavailable
+            }
+        }
+        return fileLoginSelection().map(DiscoveryLogin.present) ?? .absent
+    }
+
+    private func fileLoginSelection() -> LoginSelection? {
         guard mode == .file || mode == .auto, FileManager.default.fileExists(atPath: file.path) else { return nil }
         return .file((try? loadFile()).flatMap { AuthSwap$Codex.authIdentity($0.data) })
     }
@@ -587,11 +615,11 @@ struct AuthStorage$Codex {
                 return SecItemAdd(item as CFDictionary, nil)
             }
             guard status == errSecSuccess else { throw Failure.keychain(status) }
-            if let fallback, let fallbackOwner, let publishedLogin = AuthSwap$Codex.authIdentity(data),
+            if let fallback, let fallbackOwner, AuthSwap$Codex.authIdentity(data) != nil,
                Self.sameCredentials(fallback.data, data) || Self.sameCredentials(fallback.data, previous?.data),
                !AuthSwap$Codex.fileIsShared(home: home, fileHome: home) {
                 try? AuthSwap$Codex.deleteReturnedCopy(fallback, from: self, owner: fallbackOwner,
-                                                       publishedLogin: publishedLogin) { candidate, owner in
+                                                       publishedData: data) { candidate, owner in
                     let inventory = try Self.profileRevision()
                     try Self.validateMutation(homes: [home, candidate.home], includesKeyring: true,
                                               tracksDirectoryContents: false) {

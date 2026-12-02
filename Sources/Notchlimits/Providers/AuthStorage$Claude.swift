@@ -164,7 +164,8 @@ enum AuthStorage$Claude {
             isOriginal = true
         } else {
             guard current.opaqueKeychain == nil else { return }
-            isOriginal = current.login == previous.login && current.stub == previous.stub
+            isOriginal = (current.login == previous.login && current.stub == previous.stub)
+                || current.matchesRefreshGrant(previous)
         }
         if isOriginal {
             defaults.removeObject(forKey: pendingPrimaryFallbackKey)
@@ -195,9 +196,30 @@ enum AuthStorage$Claude {
                 "changed": "\(info.st_ctimespec.tv_sec):\(info.st_ctimespec.tv_nsec)"]
     }
 
+    static func captureRemovalFallback(in directory: URL) -> (URL) -> Bool {
+        let file = directory.appendingPathComponent(".credentials.json")
+        if var expected = fallbackIdentity(file) {
+            // Staging may rename the containing directory while keeping the file.
+            expected["path"] = nil
+            return { directory in
+                var current = fallbackIdentity(directory.appendingPathComponent(".credentials.json"))
+                current?["path"] = nil
+                return current == expected
+            }
+        }
+        let missing = DirectoryIdentity.missingPath(file) != nil
+        return { directory in
+            missing && DirectoryIdentity.missingPath(directory.appendingPathComponent(".credentials.json")) != nil
+        }
+    }
+
     /// Записи с датой последнего изменения. Только атрибуты — секрет не
     /// читается, диалога пароля не будет.
     static func items() -> [(service: String, modified: Date?)] {
+        discoveredItems().items
+    }
+
+    static func discoveredItems() -> (items: [(service: String, modified: Date?)], keychainAvailable: Bool) {
         var found: [String: Date?] = [:]
         let keychain = keychainItems()
         for item in keychain ?? [] {
@@ -234,13 +256,14 @@ enum AuthStorage$Claude {
             }
             if found[service] == nil { found[service] = attributes[.modificationDate] as? Date }
         }
-        return found
+        let items = found
             .map { (service: $0.key, modified: $0.value) }
             .sorted { lhs, rhs in
                 if lhs.service == baseService { return true }
                 if rhs.service == baseService { return false }
                 return lhs.service < rhs.service
             }
+        return (items, keychain != nil)
     }
 
     /// nil means ownership metadata is unavailable; destructive callers must defer.
@@ -371,8 +394,20 @@ enum AuthStorage$Claude {
         let login: Data?
         let stub: Data?
         var opaqueKeychain: RemovalKeychainProof?
+        var refreshGrant: Data?
 
         var hasCredential: Bool { login != nil || stub != nil || opaqueKeychain != nil }
+
+        func matchesRefreshGrant(_ other: Self) -> Bool {
+            guard let refreshGrant else { return false }
+            return other.refreshGrant == refreshGrant
+        }
+
+        // Earlier receipts still prove an exact login without a grant digest.
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.directory == rhs.directory && lhs.login == rhs.login && lhs.stub == rhs.stub
+                && lhs.opaqueKeychain == rhs.opaqueKeychain
+        }
     }
 
     struct RemovalKeychainProof: Codable, Equatable {
@@ -457,7 +492,9 @@ enum AuthStorage$Claude {
             }
             guard let login = parse(json),
                   let tokens = try? JSONEncoder().encode([backend, login.accessToken, login.refreshToken]) else { return nil }
-            return DesktopLoginProof(directory: directoryProof, login: Data(SHA256.hash(data: tokens)), stub: nil)
+            let grant = login.refreshToken.flatMap { try? JSONEncoder().encode([backend, $0]) }
+            return DesktopLoginProof(directory: directoryProof, login: Data(SHA256.hash(data: tokens)), stub: nil,
+                                     refreshGrant: grant.map { Data(SHA256.hash(data: $0)) })
         }
         let stillCurrent = captureCredentialRevision(for: service, directory: owner)
         guard let first = observe(), observe() == first, stillCurrent() != false,

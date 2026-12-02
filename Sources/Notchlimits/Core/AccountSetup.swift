@@ -65,8 +65,11 @@ enum AccountSetup {
         if name.isEmpty {
             // Пока в ~/.codex подменён вход профиля (открыт в приложении),
             // основной живёт в запасе — туда и входим, чужой вход не трогаем.
-            let home = AuthSwap$Codex.liveHome(columnID: AuthSwap$Codex.defaultColumnID,
-                                              home: AuthSwap$Codex.baseHome)
+            guard let home = try? AuthSwap$Codex.loginHome(columnID: AuthSwap$Codex.defaultColumnID,
+                                                          home: AuthSwap$Codex.baseHome) else {
+                showAlert(title: L.t("setup.failed.title"), message: L.t("appswitch.error.inProgress"))
+                return
+            }
             try? FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
             let script = """
             #!/bin/zsh
@@ -124,7 +127,10 @@ enum AccountSetup {
             }
             // Входим туда, где вход колонки лежит прямо сейчас: для основного
             // аккаунта это может быть запас, пока в ~/.codex чужой.
-            let live = AuthSwap$Codex.liveHome(columnID: account.id, home: home)
+            guard let live = try? AuthSwap$Codex.loginHome(columnID: account.id, home: home) else {
+                showAlert(title: L.t("setup.failed.title"), message: L.t("appswitch.error.inProgress"))
+                return
+            }
             try? FileManager.default.createDirectory(at: live, withIntermediateDirectories: true)
             let directory = AuthSwap$Codex.isBaseHome(live) || live == AuthSwap$Codex.stashHome
                 ? Target.codex.mainScriptDirectory

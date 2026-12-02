@@ -43,6 +43,7 @@ private enum Fixture {
         return path
     }
     static var denyCodexRead = false
+    static var denyCodexMetadata = false
     static var failDefaultsSynchronization = false
     static var denyClaudeMetadata = false
     static var denyClaudeRead = false
@@ -613,7 +614,6 @@ enum DesktopApp {
         } catch { completion(.failure(error)) }
     }
 }
-protocol AccountDiscovery { func discover() -> [DiscoveredAccount] }
 enum BinaryLocator { static func claudeVersion(fallback: String) -> String { Fixture.cliVersion }
     static func codex() -> URL? { nil }
     static func version(of binary: URL, fallback: String) -> String { fallback }
@@ -679,6 +679,7 @@ func SecItemCopyMatching(_ query: CFDictionary, _ result: UnsafeMutablePointer<C
             guard !Fixture.denyCodexRead else { return errSecInteractionNotAllowed }
             result?.pointee = data as CFData
         } else {
+            guard !Fixture.denyCodexMetadata else { return errSecInteractionNotAllowed }
             var attributes: [String: Any] = [kSecAttrService as String: "Codex Auth", kSecAttrAccount as String: key]
             attributes[kSecAttrModificationDate as String] = Fixture.codexModified[key]
             if (query as NSDictionary)[kSecReturnPersistentRef as String] as? Bool == true {
@@ -1757,7 +1758,8 @@ enum Authentication {
             case "profile-active-migration": try profileActiveMigration()
             case "profile-settings-migration": try profileSettingsMigration()
             case "profile-settings-existing": try profileSettingsExisting()
-            case "profile-settings-collision": try profileSettingsCollision()
+            case "profile-settings-collision": try profileSettingsCollision(currentOwnerExists: true)
+            case "profile-settings-offline-owner": try profileSettingsCollision(currentOwnerExists: false)
             case "profile-settings-nested": try profileSettingsNested()
             case "lost-response": try await lostResponse()
             case "failed-save": try await failedSave()
@@ -4696,20 +4698,24 @@ enum Authentication {
     }
 
     @MainActor
-    private static func profileSettingsCollision() throws {
-        for name in ["default", "profile:default"] {
+    private static func profileSettingsCollision(currentOwnerExists: Bool) throws {
+        let names = currentOwnerExists ? ["default", "profile:default"] : ["profile:default"]
+        for name in names {
             try Fixture.writeAuth(ProfileDirectories.codexRoot.appendingPathComponent(name),
                                   account: "synthetic-" + name, refresh: "refresh-" + name)
         }
-        let legacyID = "codex:profile:default"
-        UserDefaults.standard.set([legacyID], forKey: "hiddenColumns")
-        UserDefaults.standard.set([legacyID: "Shared legacy name"], forKey: "columnNames")
+        let currentID = AuthSwap$Codex.profileColumnID("default")
+        UserDefaults.standard.set([currentID], forKey: "hiddenColumns")
+        UserDefaults.standard.set([currentID: "Default profile"], forKey: "columnNames")
         let store = UsageStore(providers: [:], discovery: Discovery$Real())
         store.rediscover(force: true)
-        try expect(store.columns.count == 2, "Colliding legacy profiles missing")
-        try expect(store.visibleColumns.isEmpty, "Legacy collision revealed a hidden account")
-        try expect(store.columns.allSatisfy { $0.customName == "Shared legacy name" },
-                   "Migration removed settings still owned by the default profile")
+        try expect(store.columns.count == names.count, "Expected profiles were not discovered")
+        try expect(store.visibleColumns.map(\.profileName) == ["profile:default"],
+                   "A current hidden preference was copied to another profile")
+        try expect(store.visibleColumns.first?.customName == nil,
+                   "A current custom name was copied to another profile")
+        try expect(store.customNames[currentID] == "Default profile",
+                   "Migration removed settings owned by the default profile")
     }
 
     @MainActor

@@ -28,6 +28,7 @@ enum Lifecycle$Authentication {
             case "renew": try await nativeRenewal(mode: parts[1], change: parts[2])
             case "usage": try await usageLogin(codex: parts[1] == "codex", mode: parts[2], change: parts[3])
             case "usage-keychain-owner": try await queuedKeychainUsage(replaceOwner: parts[1] == "replace")
+            case "usage-recovery-scan": try incompleteRecoveryDiscovery()
             default: throw Failure(description: "Unknown authentication lifecycle scenario")
             }
         } catch { print("FAIL: \(error)"); exit(1) }
@@ -293,7 +294,9 @@ enum Lifecycle$Authentication {
         seed.windows = [LimitWindow(key: window, title: "Usage", utilization: 96, resetsAt: nil)]
         ThresholdNotifier().evaluate(column: seed)
         Fixture.notifications = []
-        let store = UsageStore(providers: [kind: provider], discovery: RoutedUsageDiscovery(accountID: id))
+        let metadataOutage = change.hasPrefix("warm-metadata")
+        let discovery: any AccountDiscovery = metadataOutage ? Discovery$Real() : RoutedUsageDiscovery(accountID: id)
+        let store = UsageStore(providers: [kind: provider], discovery: discovery)
         store.setCustomName("Preserved name", for: id)
         store.setHidden(id, hidden: true)
         store.start()
@@ -301,7 +304,12 @@ enum Lifecycle$Authentication {
         try expect(history(id, window) == [7, 12] && Fixture.refreshCalls == 0,
                    "The first completed production poll did not establish the original usage epoch")
 
-        if change.hasPrefix("warm-") {
+        if metadataOutage {
+            try checkUsageMetadataOutage(store, id: id, window: window, home: home, codex: codex,
+                                         logout: change == "warm-metadata-logout",
+                                         fallback: change == "warm-metadata-fallback")
+            return
+        } else if change.hasPrefix("warm-") {
             try await checkWarmUsage(store, id: id, window: window, home: home, mode: mode,
                                      codex: codex, phase: String(change.dropFirst("warm-".count)))
             return
@@ -414,16 +422,134 @@ enum Lifecycle$Authentication {
     }
 
     @MainActor
+    private static func incompleteRecoveryDiscovery() throws {
+        Fixture.keychainExists = false
+        let stage = Fixture.root.appendingPathComponent(".duplicate-usage-stage")
+        let retained = Fixture.root.appendingPathComponent("usage-retained")
+        try login(stage, account: "available-stage", mode: "file")
+        try login(retained, account: "unavailable-retained", mode: "keyring")
+        func owner(_ home: URL) throws -> String {
+            var info = stat()
+            guard Darwin.lstat(home.path, &info) == 0 else {
+                throw Failure(description: "Missing duplicate-cleanup fixture directory")
+            }
+            return "file:\(info.st_dev):\(info.st_ino)"
+        }
+        let defaults = UserDefaults.standard
+        let stageID = "usage-stage"
+        let id = "codex-recovery:" + stageID
+        let window = LimitWindow(key: "main.primary_window", title: "Usage", utilization: 85, resetsAt: nil)
+        // Model a pending duplicate cleanup whose source no longer exists.
+        let checkpoint = ["home": stage.path, "owner": try owner(stage), "cleanupSource": "previous-source",
+                          "cleanupRetainedID": "retained-owner", "cleanupRetainedHome": retained.path,
+                          "cleanupRetainedOwner": try owner(retained), "cleanupBackend": "file"]
+        defaults.set(["profiles": [stageID: checkpoint]], forKey: "codexAppRecoveredBackups")
+        guard let data = try AuthSwap$Codex.authData(home: stage), let epoch = AuthSwap$Codex.usageLogin(data) else {
+            throw Failure(description: "Missing readable staged login")
+        }
+        Fixture.seedUsageEpoch(epoch, columnID: id)
+        var cached = AccountColumn(id: id, provider: .codex, profileName: stage.lastPathComponent)
+        cached.windows = [window]
+        cached.updatedAt = Date()
+        UsageCache().save(cached)
+        _ = UsageHistory().record(columnID: id, window: window, now: Date())
+        ThresholdNotifier().evaluate(column: cached)
+        Fixture.notifications = []
+        Fixture.denyCodexRead = true
+        let store = UsageStore(providers: [:], discovery: Discovery$Real())
+        store.rediscover(force: true)
+        try expect(try currentUsageColumn(store, id: id).fromCache,
+                   "Complete discovery did not expose the file-backed stage")
+        // An unreadable primary-return receipt defers replay of this other cleanup.
+        defaults.set(Data("unreadable checkpoint".utf8), forKey: "codexAppPrimaryReturn")
+        store.rediscover(force: true)
+        try expect(UsageCache().load(id: id)?.windows == [window] && history(id, window.key) == [85],
+                   "Incomplete primary-return discovery retired the readable stage's usage")
+        try expect(try !currentUsageColumn(store, id: id).hasData,
+                   "Incomplete recovery exposed the unverified stage")
+        defaults.removeObject(forKey: "codexAppPrimaryReturn")
+        store.rediscover(force: true)
+        try expect(try currentUsageColumn(store, id: id).fromCache && history(id, window.key) == [85],
+                   "Complete replay did not restore the unchanged recovery's usage")
+        try Foundation.FileManager.default.removeItem(at: stage.appendingPathComponent("auth.json"))
+        Fixture.denyCodexRead = false
+        store.rediscover(force: true)
+        try expect(!store.columns.contains { $0.id == id } && UsageCache().load(id: id) == nil
+                   && history(id, window.key).isEmpty,
+                   "Complete discovery did not retire the stage after its login was removed")
+    }
+
+    @MainActor
+    private static func checkUsageMetadataOutage(_ store: UsageStore, id: String, window: String,
+                                                 home: URL, codex: Bool, logout: Bool, fallback: Bool) throws {
+        let previous = try currentUsageColumn(store, id: id)
+        let defaults = UserDefaults.standard
+        let thresholds = defaults.dictionary(forKey: "notifiedThresholds") as? [String: String]
+        let epochs = defaults.dictionary(forKey: "usageLoginEpochs") as? [String: String]
+        try expect(epochs?[id] != nil && thresholds?.isEmpty == false,
+                   "The initial poll did not establish usage ownership and notification state")
+        var fallbackIdentity: String?
+        if fallback {
+            let source = Fixture.root.appendingPathComponent("independent-fallback")
+            try Fixture.writeAuth(source, account: "independent-fallback", refresh: "different-fixture-grant", expired: false)
+            let data = try Data(contentsOf: source.appendingPathComponent("auth.json"))
+            try data.write(to: home.appendingPathComponent("auth.json"))
+            fallbackIdentity = AuthSwap$Codex.authIdentity(data)
+            try expect(fallbackIdentity != nil, "The fixture did not create an independently readable auto fallback")
+        }
+        Fixture.denyCodexMetadata = codex
+        Fixture.denyClaudeMetadata = !codex
+        if let fallbackIdentity {
+            let listed = Discovery$Real().discover().first { $0.id == id }
+            try expect(listed?.codexLogin == .file(fallbackIdentity),
+                       "Discovery hid the readable native auto fallback while metadata was unavailable")
+        }
+        store.refreshStale()
+        try expect(UsageCache().load(id: id)?.updatedAt == previous.updatedAt && history(id, window) == [7, 12]
+                   && defaults.dictionary(forKey: "notifiedThresholds") as? [String: String] == thresholds
+                   && defaults.dictionary(forKey: "usageLoginEpochs") as? [String: String] == epochs,
+                   "Temporary metadata failure retired the last verified account's usage state")
+        let hidden = try currentUsageColumn(store, id: id)
+        try expect(!hidden.hasData && hidden.updatedAt == nil && Fixture.usageCalls == 1,
+                   "A metadata outage exposed cached usage or started an early poll")
+        if logout {
+            if codex { Fixture.codexKeychain[Fixture.codexKey(home)] = nil }
+            else { Fixture.keychainExists = false }
+        }
+        Fixture.denyCodexMetadata = false
+        Fixture.denyClaudeMetadata = false
+        store.rediscover(force: true)
+        if logout {
+            let persistedEpochs = defaults.dictionary(forKey: "usageLoginEpochs") as? [String: String]
+            let persistedThresholds = defaults.dictionary(forKey: "notifiedThresholds") as? [String: String]
+            try expect(store.account(for: id) == nil && !store.columns.contains { $0.id == id }
+                       && UsageCache().load(id: id) == nil && history(id, window).isEmpty
+                       && persistedEpochs?[id] == nil
+                       && persistedThresholds?.keys.contains { $0.hasPrefix(id + "|") } != true,
+                       "A later confirmed logout did not retire the account's usage state")
+        } else {
+            let restored = try currentUsageColumn(store, id: id)
+            try expect(restored.fromCache && restored.windows == previous.windows && restored.updatedAt == previous.updatedAt
+                       && history(id, window) == [7, 12] && Fixture.notifications.isEmpty && Fixture.usageCalls == 1,
+                       "The unchanged account did not regain its cache after metadata access returned")
+        }
+    }
+
+    @MainActor
     private static func checkWarmUsage(_ store: UsageStore, id: String, window: String, home: URL,
                                        mode: String, codex: Bool, phase: String) async throws {
         let replaced = ["replace", "replace-denied", "poll-denied"].contains(phase)
         let denied = phase.hasSuffix("-denied")
+        let openingPanel = phase.hasPrefix("panel-busy")
+        let busy = phase == "busy" || openingPanel
+        let cacheMissing = phase == "panel-busy-no-cache"
         let owner = DirectoryIdentity.capture(home)
         guard let profile = store.account(for: id) else {
             throw Failure(description: "Warm test did not start from a discovered profile")
         }
         let previous = try currentUsageColumn(store, id: id)
         let expectedRequests = Fixture.usageCalls
+        if cacheMissing { UsageCache().remove(id: id) }
         let fallback: Data?
         if !denied { fallback = nil }
         else if codex { fallback = Fixture.codexKeychain[Fixture.codexKey(home)] }
@@ -448,8 +574,13 @@ enum Lifecycle$Authentication {
 
         Fixture.denyCodexRead = denied && codex
         Fixture.denyClaudeRead = denied && !codex
-        if phase == "busy" {
-            try await rescanWithBusyKeychain(store)
+        if busy {
+            try await rescanWithBusyKeychain(store, openingPanel: openingPanel)
+            if openingPanel {
+                try await Task.sleep(nanoseconds: 50_000_000)
+                try expect(Fixture.usageCalls == expectedRequests && Fixture.refreshCalls == 0,
+                           "Opening the panel scheduled a poll although hidden usage was still fresh")
+            }
         } else if phase == "poll-denied" {
             store.refreshAll()
             var finished = false
@@ -474,7 +605,12 @@ enum Lifecycle$Authentication {
             try expect(Fixture.usageCalls == expectedRequests && Fixture.refreshCalls == 0,
                        "Rediscovery hid stale data only after calling a provider endpoint")
         }
-        if denied || phase == "busy" {
+        if cacheMissing {
+            try expect(UsageCache().load(id: id) == nil && history(id, window) == [7, 12],
+                       "A missing cache altered history or prompted an early usage update")
+            return
+        }
+        if denied || busy {
             try expect(UsageCache().load(id: id)?.windows == previous.windows && history(id, window) == [7, 12],
                        "Temporary proof failure erased the last verified login's cache or history")
             Fixture.denyCodexRead = false
@@ -514,7 +650,7 @@ enum Lifecycle$Authentication {
     }
 
     @MainActor
-    private static func rescanWithBusyKeychain(_ store: UsageStore) async throws {
+    private static func rescanWithBusyKeychain(_ store: UsageStore, openingPanel: Bool) async throws {
         let ready = DispatchSemaphore(value: 0)
         let release = DispatchSemaphore(value: 0)
         let holder = Task.detached {
@@ -524,7 +660,10 @@ enum Lifecycle$Authentication {
             }
         }
         let entered = ready.wait(timeout: .now() + 2) == .success
-        if entered { store.rediscover(force: true) }
+        if entered {
+            if openingPanel { store.refreshStale() }
+            else { store.rediscover(force: true) }
+        }
         release.signal()
         let status = await holder.value
         try expect(entered, "The synthetic operation did not hold the real Keychain interaction lock")

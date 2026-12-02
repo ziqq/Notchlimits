@@ -74,6 +74,12 @@ class ClaudeLifecycleRegressions(unittest.TestCase):
     def test_removal_rechecks_confirmed_claude_login_after_staging(self):
         self.check_scenario("remove-confirmed:keychain:staged")
 
+    def test_removal_confirmation_pins_the_claude_fallback(self):
+        for backend in ("primary", "managed"):
+            for phase in ("appeared", "replaced", "rewritten", "stable"):
+                with self.subTest(backend=backend, phase=phase):
+                    self.check_scenario(f"remove-confirmed-fallback:{backend}:{phase}")
+
     def check_cli_retirement_restart(self, phase, backend, selection, behavior="restore"):
         with tempfile.TemporaryDirectory(prefix="notchlimits-cli-retirement-", dir="/private/tmp") as directory:
             root = pathlib.Path(directory)
@@ -188,6 +194,11 @@ class ClaudeLifecycleRegressions(unittest.TestCase):
 
     def test_replacement_native_primary_can_switch_desktop_and_be_removed(self):
         self.check_desktop_retirement_restart("keychain-replacement", case="native-primary")
+
+    def test_interrupted_primary_removal_preserves_an_access_token_refresh(self):
+        for case in ("native-primary", "shared-primary"):
+            with self.subTest(case=case):
+                self.check_desktop_retirement_restart("refreshed", case=case)
 
     def test_cli_retirement_rebinds_only_the_original_rollback_file(self):
         for phase in ("selected", "locked", "copied"):

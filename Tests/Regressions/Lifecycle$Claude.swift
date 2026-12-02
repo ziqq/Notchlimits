@@ -198,6 +198,8 @@ enum Lifecycle$Claude {
                 try nativePrimaryReplay(phase: args[1])
             case "remove-confirmed":
                 try removeConfirmed(backend: args[1], phase: args[2])
+            case "remove-confirmed-fallback":
+                try removeConfirmedFallback(primary: args[1] == "primary", phase: args[2])
             case "dotdir":
                 try dotdir(mode: args[1])
             case "lock-syscall":
@@ -274,6 +276,50 @@ enum Lifecycle$Claude {
             try expect(menu.failure != nil && login == "synthetic-new-owner", "The previous confirmation retired the new login")
         } else {
             try expect(menu.failure == nil && login == nil, "The unchanged login did not remove successfully")
+        }
+    }
+
+    @MainActor
+    private static func removeConfirmedFallback(primary: Bool, phase: String) throws {
+        Fixture.claudeEntries = [:]
+        let manager = Foundation.FileManager.default
+        let directory: URL
+        let service: String
+        if primary {
+            directory = Fixture.storageDirectory
+            service = AuthStorage$Claude.baseService
+            try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+            Fixture.claudeEntries?[service] = Fixture.claudeLogin("primary", expired: false)
+        } else {
+            let (account, profileDirectory) = try profile(file: false)
+            guard case .claudeKeychain(let namespace, _) = account.source else {
+                throw Failure(description: "Fixture Claude profile was not discovered")
+            }
+            directory = profileDirectory
+            service = namespace
+        }
+        let file = directory.appendingPathComponent(".credentials.json")
+        if phase != "appeared" { try nativeFallbackBytes("previous-fallback").write(to: file) }
+        let replacement = try nativeFallbackBytes("new-fallback")
+        let originalLogin = AuthStorage$Claude.credentials(service: service, interactive: false)?.accessToken
+        let id = "claude:" + service
+        let store = UsageStore(providers: [:], discovery: Discovery$Real())
+        store.rediscover(force: true)
+        try expect(store.account(for: id) != nil && originalLogin != nil, "Fixture has no preferred login")
+        let menu = RegressionProfileMenu(store: store)
+        if phase != "stable" {
+            menu.beforeConfirmation = {
+                try! replacement.write(to: file, options: phase == "rewritten" ? [] : .atomic)
+            }
+        }
+        menu.remove(column: id)
+        let currentLogin = AuthStorage$Claude.credentials(service: service, interactive: false)?.accessToken
+        if phase == "stable" {
+            try expect(menu.failure == nil && currentLogin == nil && !manager.fileExists(atPath: file.path),
+                       "The unchanged dual-store login did not remove successfully")
+        } else {
+            try expect(menu.failure != nil && currentLogin == originalLogin && Data(contentsOf: file) == replacement,
+                       "The previous confirmation removed a newer fallback or the preferred login")
         }
     }
 
@@ -406,6 +452,31 @@ enum Lifecycle$Claude {
         Fixture.root.appendingPathComponent("shared-primary-defaults.plist")
     }
 
+    private static func refreshedAccessToken(for login: String) -> [String: Any] {
+        var credentials = Fixture.claudeLogin(login, expired: false)
+        var oauth = credentials["claudeAiOauth"] as! [String: Any]
+        oauth["accessToken"] = "synthetic-refreshed-access"
+        credentials["claudeAiOauth"] = oauth
+        return credentials
+    }
+
+    @MainActor
+    private static func markOriginalPrimaryDesktop(_ account: DiscoveredAccount) throws {
+        CLISelection$Claude.isEnabled = false
+        try switchTo(account)
+        try Data("old Desktop session".utf8).write(to: desktopDirectory().appendingPathComponent("session"))
+    }
+
+    @MainActor
+    private static func expectOriginalPrimaryDesktop(_ account: DiscoveredAccount) throws {
+        let previous = DesktopApp.supportDirectory.appendingPathComponent("claude-app/" + AccountSwitcher.slug(account.id))
+        CLISelection$Claude.isEnabled = false
+        try switchTo(account)
+        try expect(try desktopDirectory().path == previous.path
+                   && String(contentsOf: previous.appendingPathComponent("session"), encoding: .utf8) == "old Desktop session",
+                   "An access-token refresh retired the existing Desktop session")
+    }
+
     @MainActor
     private static func sharedPrimaryCut(phase: String) throws {
         let fs = Foundation.FileManager.default
@@ -428,13 +499,14 @@ enum Lifecycle$Claude {
             ClaudeLifecycleSignals.opaqueService = base
             Fixture.denyClaudeRead = true
         }
+        if phase == "refreshed" { try markOriginalPrimaryDesktop(account) }
         func cut() {
             let values = UserDefaults.standard.dictionaryRepresentation()
             try! PropertyListSerialization.data(fromPropertyList: values, format: .binary, options: 0)
                 .write(to: sharedPrimaryCheckpoint)
             _exit(86)
         }
-        if phase == "before" {
+        if phase == "before" || phase == "refreshed" {
             Fixture.beforeCredentialDelete = cut
         } else {
             ClaudeLifecycleSignals.afterKeychainDeletion = { if $0 == base { cut() } }
@@ -455,6 +527,7 @@ enum Lifecycle$Claude {
         let alternate = AuthStorage$Claude.profileService(forConfigPath: alias.path)
         Fixture.claudeEntries = [alternate: Fixture.claudeLogin("alternate", expired: false)]
         if phase == "before" { Fixture.claudeEntries?[base] = Fixture.claudeLogin("old-primary", expired: false) }
+        if phase == "refreshed" { Fixture.claudeEntries?[base] = refreshedAccessToken(for: "old-primary") }
         if phase == "keychain-replacement" || phase.hasPrefix("retry-") {
             Fixture.claudeEntries?[base] = Fixture.claudeLogin("replacement-primary", expired: false)
         }
@@ -476,10 +549,13 @@ enum Lifecycle$Claude {
         let accounts = Discovery$Real().discover()
         try expect(accounts.contains(where: { $0.id == "claude:" + alternate }),
                    "Recovery removed the independent Keychain alias")
-        let wantedPrimary = ["before", "replacement", "keychain-replacement"].contains(phase)
+        let wantedPrimary = ["before", "replacement", "keychain-replacement", "refreshed"].contains(phase)
         try expect(accounts.contains(where: { $0.id == primaryID }) == wantedPrimary,
                    "Restart reintroduced a deleted primary or hid an independent fresh login")
-        if phase == "before" {
+        if phase == "refreshed", let refreshed = accounts.first(where: { $0.id == primaryID }) {
+            try expectOriginalPrimaryDesktop(refreshed)
+        }
+        if phase == "before" || phase == "refreshed" {
             Fixture.claudeEntries?[base] = nil
             try expect(Discovery$Real().discover().contains(where: { $0.id == primaryID }),
                        "An interrupted preparation suppressed the native file after an unrelated logout")
@@ -547,9 +623,7 @@ enum Lifecycle$Claude {
               AuthStorage$Claude.keychainServices(in: directory) == [service] else {
             throw Failure(description: "The fixture did not discover an unshared native login")
         }
-        CLISelection$Claude.isEnabled = false
-        try switchTo(account)
-        try Data("old Desktop session".utf8).write(to: desktopDirectory().appendingPathComponent("session"))
+        try markOriginalPrimaryDesktop(account)
         if phase == "opaque" {
             ClaudeLifecycleSignals.opaqueService = service
             Fixture.denyClaudeRead = true
@@ -568,6 +642,7 @@ enum Lifecycle$Claude {
         let service = AuthStorage$Claude.baseService
         let deleted = phase == "deleted"
         Fixture.claudeEntries = deleted ? [:] : [service: Fixture.claudeLogin("old-native-keychain", expired: false)]
+        if phase == "refreshed" { Fixture.claudeEntries?[service] = refreshedAccessToken(for: "old-native-keychain") }
         if phase == "opaque" { ClaudeLifecycleSignals.opaqueService = service }
         try expect(!manager.fileExists(atPath: file.path), "The child stopped before isolating the native fallback")
         func checkpoints() throws -> [URL] {
@@ -627,6 +702,9 @@ enum Lifecycle$Claude {
                    "Native credential cleanup changed unrelated profile configuration")
         try expect(accounts.contains(where: { $0.id == "claude:" + service }) == !deleted,
                    "Restart changed the committed state of the native account")
+        if phase == "refreshed", let refreshed = accounts.first(where: { $0.id == "claude:" + service }) {
+            try expectOriginalPrimaryDesktop(refreshed)
+        }
         if deleted {
             try expect(!manager.fileExists(atPath: file.path), "Restart restored a committed removal's fallback")
         } else {

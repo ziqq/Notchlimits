@@ -137,6 +137,7 @@ final class AppSwitcher$Claude: AppAccountSwitcher {
         func matchesPreviousLogin(_ current: AuthStorage$Claude.DesktopLoginProof) -> Bool {
             guard let previousLogin, current.directory != nil else { return false }
             if current == previousLogin { return true }
+            if current.directory == previousLogin.directory, current.matchesRefreshGrant(previousLogin) { return true }
             if let opaque = previousLogin.opaqueKeychain, current.directory == previousLogin.directory {
                 return AuthStorage$Claude.removalKeychainProof(service: service) == opaque
             }

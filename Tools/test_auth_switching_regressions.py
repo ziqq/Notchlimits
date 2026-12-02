@@ -15,7 +15,7 @@ class AuthenticationSwitchingRegressions(unittest.TestCase):
         support = (FIXTURES / "Authentication.swift").read_text().split("\n@main\n", 1)[0]
         # Exercise production DesktopApp with AppKit's process boundaries replaced.
         start = support.index("\nenum DesktopApp {")
-        end = support.index("\nprotocol AccountDiscovery", start)
+        end = support.index("\nenum BinaryLocator", start)
         support = support[:start] + support[end:]
         home = "override var homeDirectoryForCurrentUser: URL { Fixture.root }"
         assert support.count(home) == 1
@@ -34,7 +34,7 @@ class AuthenticationSwitchingRegressions(unittest.TestCase):
         fixture = pathlib.Path(build.name) / "Switching$Authentication.swift"
         fixture.write_text(support + "\n" + (FIXTURES / fixture.name).read_text())
         cls.executable = compile_fixture(build.name, "AuthenticationSwitching", [
-            "Model/Models.swift", "Model/Account.swift", "Core/JWT.swift",
+            "Model/Models.swift", "Model/Account.swift", "Core/JWT.swift", "Core/AccountDiscovery.swift",
             "Core/AccountSwitcher.swift", "Core/AppAccountSwitcher.swift", "Core/DesktopApp.swift",
             "Core/CLISelection$Claude.swift", "Core/StorageLock$Claude.swift",
             "Core/AccountRemoval.swift", "Core/AuthStorage$Codex.swift", "Core/AuthSwap$Codex.swift",

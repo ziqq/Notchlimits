@@ -505,13 +505,13 @@ for mode in ("keyring", "auto"):
             scenario_test("audit-paired-return:" + mode + ":live"))
 
 
-def audit_published_fallback_restart(mode, remove_new_file=False):
+def audit_published_fallback_restart(mode, change=None):
     def test(self):
         with tempfile.TemporaryDirectory(prefix="notchlimits-published-fallback-", dir="/private/tmp") as directory:
             root = pathlib.Path(directory)
             cut = swift_regression.run_fixture(self.executable, f"audit-file-publication:{mode}:cut", root)
             self.assertEqual(cut.returncode, 86, cut.stdout + cut.stderr)
-            scenario = "audit-file-publication-restart" + (":remove-file" if remove_new_file else "")
+            scenario = "audit-file-publication-restart" + (f":{change}" if change else "")
             restart = swift_regression.run_fixture(self.executable, scenario, root)
             self.assertEqual(restart.returncode, 0, restart.stdout + restart.stderr)
     return test
@@ -520,7 +520,10 @@ def audit_published_fallback_restart(mode, remove_new_file=False):
 for mode in ("keyring", "auto"):
     setattr(CodexRestorationRegressions, f"test_file_transfer_publication_{mode}_restart", audit_published_fallback_restart(mode))
     setattr(CodexRestorationRegressions, f"test_file_transfer_publication_{mode}_restart_remove_file",
-            audit_published_fallback_restart(mode, remove_new_file=True))
+            audit_published_fallback_restart(mode, "remove-file"))
+    for change in ("access-refresh", "legacy-refresh", "legacy-exact", "independent"):
+        setattr(CodexRestorationRegressions, f"test_file_transfer_publication_{mode}_restart_{change.replace('-', '_')}",
+                audit_published_fallback_restart(mode, change))
 
 
 stash_cases = [(mode, relogin, "available") for mode, relogin in product(("file", "keyring"), repeat=2)]
@@ -528,6 +531,15 @@ stash_cases.append(("file", "file", "unavailable"))
 for action, (mode, relogin, availability) in product(("switch", "remove"), stash_cases):
     name = f"test_inactive_stash_{action}_{mode}_{relogin}_{availability}"
     setattr(CodexRestorationRegressions, name, scenario_test(f"inactive-stash:{action}:{mode}:{relogin}:{availability}"))
+
+for mode in ("file", "keyring"):
+    for action in ("discover", "late-switch"):
+        name = f"test_inactive_stash_{action.replace('-', '_')}_{mode}"
+        setattr(CodexRestorationRegressions, name, scenario_test(f"inactive-stash:{action}:{mode}:{mode}:available"))
+    setattr(CodexRestorationRegressions, f"test_unexposed_stash_{mode}", scenario_test(f"unexposed-stash:{mode}"))
+
+CodexRestorationRegressions.test_inactive_stash_retries_failed_synchronization = scenario_test("inactive-stash:retry:file:file:available")
+CodexRestorationRegressions.test_inactive_stash_recreated_directory = scenario_test("inactive-stash:recreated:file:file:available")
 
 for mode, change in product(("file", "keyring"), ("stable", "replaced")):
     setattr(CodexRestorationRegressions, f"test_incoming_selection_{mode}_{change}", scenario_test(f"incoming-selection:{mode}:{change}"))

@@ -34,6 +34,11 @@ enum AuthSwap$Codex {
     private static let returnedStageKey = "codexAppReturnedStage"
     private static let recoveredBackupKey = "codexAppRecoveredBackups"
     private static let recoveredBackupIDPrefix = "codex-recovery:"
+
+    static func isRecoveredBackupColumn(_ columnID: String) -> Bool {
+        columnID.hasPrefix(recoveredBackupIDPrefix)
+    }
+
     private static let duplicateRecoverySettings = Data("cli_auth_credentials_store = \"keyring\"\n".utf8)
     private static let duplicateFileSettings = Data("cli_auth_credentials_store = \"file\"\n".utf8)
     private static let sourceAuthKey = "codexAppSourceAuth"
@@ -343,7 +348,7 @@ enum AuthSwap$Codex {
     /// check. The caller holds the swap lock until the journal is settled.
     static func deleteReturnedCopy(_ record: AuthStorage$Codex.Record, from source: AuthStorage$Codex,
                                    owner: DirectoryIdentity, pair: String? = nil,
-                                   publishedLogin: String? = nil,
+                                   publishedData: Data? = nil,
                                    beforeDiscarding: (() throws -> Void)? = nil,
                                    validating: @escaping (AuthStorage$Codex, DirectoryIdentity) throws -> Void) throws {
         let defaults = UserDefaults.standard
@@ -369,8 +374,9 @@ enum AuthSwap$Codex {
             stage["returnedPairSourceHome"] = source.home.path
             stage["returnedPairSourceOwner"] = sourceKey
         }
-        if let publishedLogin {
+        if let publishedData, let publishedLogin = authIdentity(publishedData) {
             stage["publishedLogin"] = publishedLogin
+            stage["publishedGrant"] = grantIdentity(publishedData)
             stage["publishedHome"] = source.home.path
             stage["publishedOwner"] = sourceKey
         }
@@ -585,6 +591,10 @@ enum AuthSwap$Codex {
         defer { lock.unlock() }
         resumeReturnedStages()
         discoverPreviouslySavedNativeLogins()
+        if resumeCleanup {
+            if !isSwapped { _ = try? retireFormerStash() }
+            pinRecreatedFormerStashes()
+        }
         let replay = resumeCleanup ? resolveRecoveredBackups(managedDirectories: managedDirectories) : CleanupReplay()
         let backups = recoveredBackupHomes()
         let entries = recoveredBackups
@@ -611,6 +621,8 @@ enum AuthSwap$Codex {
         if homeKey(stashHome) == backup.home.path {
             state["stashHome"] = nextStashHome().path
             state["formerStashHome"] = nil
+            state["formerStashCanonicalHome"] = nil
+            state["unexposedStashHome"] = nil
         }
         state["profiles"] = entries
         UserDefaults.standard.set(state, forKey: recoveredBackupKey)
@@ -694,12 +706,18 @@ enum AuthSwap$Codex {
               let owner = DirectoryIdentity.capture(path), !isRoutedRecoveryHome(path),
               let login = entry["returnedLogin"], let name = entry["returnedBackend"],
               let backend = AuthStorage$Codex.Backend(rawValue: name) else { throw Failure.busy }
-        if let publication = entry["publishedLogin"], let home = entry["publishedHome"], let ownerKey = entry["publishedOwner"] {
+        if entry["publishedLogin"] != nil, let home = entry["publishedHome"], let ownerKey = entry["publishedOwner"] {
             let publicationEntry = ["home": home, "owner": ownerKey]
             guard let retainedHome = try availableRecoveredBackupHome(publicationEntry), retainedHome != path,
                   let retainedOwner = DirectoryIdentity.capture(retainedHome) else { return }
             let retained = try AuthStorage$Codex(home: retainedHome, mode: .keyring)
-            guard let current = try retained.load(backend: .keyring), authIdentity(current.data) == publication else { return }
+            guard let current = try retained.load(backend: .keyring) else { return }
+            guard matchesPublishedLogin(current.data, entry: entry) else {
+                // A legacy journal without a grant cannot distinguish an
+                // access-only refresh from a new login. Keep the stage private.
+                guard publishedGrant(in: entry) != nil else { throw Failure.busy }
+                return
+            }
             let copy = try AuthStorage$Codex(home: path, mode: .file)
             try cleanupReturnedCopies(in: copy, owner: owner, backend: .file, login: login,
                                       retainedRoute: retainedHome, retainedUsesKeyring: true) {
@@ -757,7 +775,7 @@ enum AuthSwap$Codex {
                 do {
                     try reconcileReturnedCopy(entry)
                     for key in ["returnedLogin", "returnedBackend", "returnedOwner", "returnedGrant",
-                                "publishedLogin", "publishedHome", "publishedOwner"] {
+                                "publishedLogin", "publishedGrant", "publishedHome", "publishedOwner"] {
                         entries[id]?[key] = nil
                     }
                 } catch {
@@ -1247,8 +1265,20 @@ enum AuthSwap$Codex {
         }
     }
 
+    private static func matchesPublishedLogin(_ data: Data, entry: [String: String]) -> Bool {
+        guard let expected = entry["publishedLogin"] else { return false }
+        if authIdentity(data) == expected { return true }
+        guard let grant = publishedGrant(in: entry) else { return false }
+        return grantIdentity(data) == grant
+    }
+
+    private static func publishedGrant(in entry: [String: String]) -> String? {
+        // Older journals can prove this only if both stores held the same login.
+        return entry["publishedGrant"] ?? (entry["publishedLogin"] == entry["returnedLogin"] ? entry["returnedGrant"] : nil)
+    }
+
     private static func pendingPublishedCopy(_ entry: [String: String], at home: URL) -> Bool {
-        guard let expected = entry["publishedLogin"], entry["publishedHome"] == home.path,
+        guard entry["publishedLogin"] != nil, entry["publishedHome"] == home.path,
               let key = entry["publishedOwner"] else { return false }
         let owner = ["home": home.path, "owner": key]
         do {
@@ -1263,7 +1293,7 @@ enum AuthSwap$Codex {
             }
             guard let record = try AuthStorage$Codex(home: path, mode: .keyring).load(backend: .keyring),
                   try availableRecoveredBackupHome(owner) == path else { return false }
-            return authIdentity(record.data) == expected
+            return matchesPublishedLogin(record.data, entry: entry)
         } catch { return true }
     }
 
@@ -1500,6 +1530,23 @@ enum AuthSwap$Codex {
         return home
     }
 
+    /// Once Terminal has a parked primary's path, it can write there after
+    /// routing changes. Record the handoff before returning that path.
+    static func loginHome(columnID: String, home: URL) throws -> URL {
+        lock.lock()
+        defer { lock.unlock() }
+        let live = liveHome(columnID: columnID, home: home)
+        if isSwapped, live.path == stashHome.path {
+            let defaults = UserDefaults.standard
+            var state = recoveredBackupState
+            if state.removeValue(forKey: "unexposedStashHome") != nil {
+                defaults.set(state, forKey: recoveredBackupKey)
+            }
+            guard defaults.synchronize() else { throw Failure.busy }
+        }
+        return live
+    }
+
     struct UsageOwner: Equatable {
         let path: String
         let directory: DirectoryIdentity?
@@ -1525,13 +1572,13 @@ enum AuthSwap$Codex {
         return UsageOwner(path: path, directory: DirectoryIdentity.capture(URL(fileURLWithPath: path)))
     }
 
-    static func discoveredLogin(columnID: String, home: URL) -> AuthStorage$Codex.LoginSelection? {
+    static func discoveredLogin(columnID: String, home: URL) -> AuthStorage$Codex.DiscoveryLogin {
         lock.lock()
         defer { lock.unlock() }
         let live = liveHome(columnID: columnID, home: home)
-        guard let source = try? storage(at: live) else { return nil }
-        let login = source.loginSelection(forDiscovery: true)
-        return homeKey(live) == source.home.path ? login : nil
+        guard let source = try? storage(at: live) else { return .unavailable }
+        let login = source.discoverLogin()
+        return homeKey(live) == source.home.path ? login : .unavailable
     }
 
     static func actionLogin(for account: DiscoveredAccount) -> ActionLogin? {
@@ -2006,6 +2053,7 @@ enum AuthSwap$Codex {
             UserDefaults.standard.set(payload.flatMap(authIdentity), forKey: sourceAuthKey)
             var state = recoveredBackupState
             if state.removeValue(forKey: "formerStashHome") != nil {
+                state["formerStashCanonicalHome"] = nil
                 UserDefaults.standard.set(state, forKey: recoveredBackupKey)
             }
         }
@@ -2325,8 +2373,7 @@ enum AuthSwap$Codex {
         clearPrimarySession()
     }
 
-    /// A CLI relogin can finish in a former stash after the primary has returned.
-    /// Only empty stores and copies of the current primary can be reused.
+    /// A Terminal session may still write to this namespace after the return.
     private static var isFormerStash: Bool {
         recoveredBackupState["formerStashHome"] as? String == stashHome.path
     }
@@ -2335,55 +2382,76 @@ enum AuthSwap$Codex {
         let stash = stashHome
         guard homeKey(stash) == path else { return }
         var state = recoveredBackupState
+        // Stashes from older versions lack this proof and may still be open in Terminal.
+        guard state["unexposedStashHome"] as? String != stash.path else { return }
         state["formerStashHome"] = stash.path
+        state["formerStashCanonicalHome"] = path
         // A rollback may have selected a replacement namespace temporarily.
         // Keep observing that namespace after clearing its active override.
         if UserDefaults.standard.string(forKey: stashHomeKey) != nil { state["stashHome"] = stash.path }
         UserDefaults.standard.set(state, forKey: recoveredBackupKey)
     }
 
-    private static func inactiveStashMatches(_ stash: AuthStorage$Codex, owner: DirectoryIdentity?,
-                                             primary: AuthStorage$Codex.Record?, checkingKeyring: Bool) throws -> Bool {
-        var matches = false
-        try AuthStorage$Codex.validateMutation(homes: [stash.home], includesKeyring: checkingKeyring,
-                                               tracksDirectoryContents: false) {
-            func matchesPrimary(_ record: AuthStorage$Codex.Record?) -> Bool {
-                record.map { AuthStorage$Codex.sameCredentials($0.data, primary?.data) } ?? true
-            }
-            matches = try matchesPrimary(stash.load(backend: .file)) &&
-                (!checkingKeyring || matchesPrimary(stash.load(backend: .keyring)))
-            guard try matchesLocation(stash, home: stashHome, owner: owner) else { throw Failure.busy }
-        }
-        return matches
-    }
-
-    private static func reusableInactiveStash(primary: AuthStorage$Codex.Record?, native: AuthStorage$Codex,
-                                              owner: DirectoryIdentity?) throws -> DirectoryIdentity? {
+    /// Detach the former route even when empty. An already-open Terminal can
+    /// finish later, and discovery will then read that directory as a recovery.
+    private static func retireFormerStash() throws -> Bool {
+        guard isFormerStash else { return false }
+        let defaults = UserDefaults.standard
+        let previousState = recoveredBackupState
+        let previousHome = defaults.string(forKey: stashHomeKey)
+        let previousMode = defaults.string(forKey: stashStoreKey)
         let stash = try AuthStorage$Codex(home: stashHome, mode: .file)
-        guard stash.home.path != native.home.path else { throw Failure.busy }
-        guard let stashOwner = DirectoryIdentity.capture(stash.home) else {
+        let formerPath = previousState["formerStashCanonicalHome"] as? String ?? stash.home.path
+        guard stash.home.path != homeKey(baseHome) else { throw Failure.busy }
+        if let stashOwner = DirectoryIdentity.capture(stash.home) {
+            guard stash.home.path == formerPath,
+                  DirectoryIdentity.capture(baseHome)?.isSameDirectory(as: stashOwner) != true else { throw Failure.busy }
+            _ = try retainUnreadableBackup(stash, owner: stashOwner)
+        } else {
             guard DirectoryIdentity.missingPath(stash.home) != nil else { throw Failure.busy }
             // A missing directory is not proof that its native Keychain item
-            // is absent. Leave the former namespace behind before reuse.
-            var state = recoveredBackupState
+            // is absent. Keep its known path for an already-issued Terminal.
+            var state = previousState
+            var entries = recoveredBackups
+            entries[UUID().uuidString] = ["home": formerPath, "waitingForFormerStash": "1"]
+            state["profiles"] = entries
             state["stashHome"] = nextStashHome().path
             state["formerStashHome"] = nil
-            let defaults = UserDefaults.standard
+            state["formerStashCanonicalHome"] = nil
+            state["unexposedStashHome"] = nil
             defaults.set(state, forKey: recoveredBackupKey)
             defaults.removeObject(forKey: stashStoreKey)
             defaults.removeObject(forKey: stashHomeKey)
-            guard defaults.synchronize() else { throw Failure.busy }
-            return nil
         }
-        guard owner?.isSameDirectory(as: stashOwner) != true else { throw Failure.busy }
-        if (try? inactiveStashMatches(stash, owner: stashOwner, primary: primary, checkingKeyring: true)) == true {
-            return stashOwner
+        guard defaults.synchronize() else {
+            // A retry must still find the former route if retirement did not persist.
+            defaults.set(previousState, forKey: recoveredBackupKey)
+            defaults.set(previousHome, forKey: stashHomeKey)
+            defaults.set(previousMode, forKey: stashStoreKey)
+            throw Failure.busy
         }
-        // An unavailable Keychain must not make a fresh file-only backup depend
-        // on the old stash. Preserve its current namespace without writing it.
-        _ = try retainUnreadableBackup(stash, owner: stashOwner)
-        guard UserDefaults.standard.synchronize() else { throw Failure.busy }
-        return nil
+        return true
+    }
+
+    private static func pinRecreatedFormerStashes() {
+        let previous = recoveredBackups
+        var entries = previous
+        for (id, entry) in previous where entry["waitingForFormerStash"] == "1" && entry["owner"] == nil {
+            guard let path = entry["home"] else { continue }
+            let home = URL(fileURLWithPath: path, isDirectory: true)
+            guard !isRoutedRecoveryHome(home), homeKey(stashHome) != path,
+                  let key = try? availableFileOwnerKey(home), homeKey(home) == path,
+                  let owner = DirectoryIdentity.capture(home), owner.matches(home),
+                  (try? availableFileOwnerKey(home)) == key else { continue }
+            entries[id] = ["home": path, "owner": key]
+        }
+        guard entries != previous else { return }
+        let saved = recoveredBackupState
+        var state = saved
+        state["profiles"] = entries
+        let defaults = UserDefaults.standard
+        defaults.set(state, forKey: recoveredBackupKey)
+        if !defaults.synchronize() { defaults.set(saved, forKey: recoveredBackupKey) }
     }
 
     /// Вход, что сейчас в `~/.codex`, — обратно владельцу.
@@ -2401,33 +2469,26 @@ enum AuthSwap$Codex {
         if !isSwapped {
             try advancePrimaryCopies()
             if let payload { trackCopies(of: payload) }
-            let formerStash = isFormerStash
-            let reusedOwner = formerStash ? try reusableInactiveStash(primary: record, native: live, owner: owner) : nil
-            if formerStash, reusedOwner == nil {
-                let freshHome = stashHome
-                try FileManager.default.createDirectory(at: freshHome.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try FileManager.default.createDirectory(at: freshHome, withIntermediateDirectories: false,
+            _ = try retireFormerStash()
+            let location = stashHome
+            let createsStash = DirectoryIdentity.missingPath(location) != nil
+            if createsStash {
+                try FileManager.default.createDirectory(at: location.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try FileManager.default.createDirectory(at: location, withIntermediateDirectories: false,
                                                         attributes: [.posixPermissions: 0o700])
             } else {
-                try FileManager.default.createDirectory(at: stashHome, withIntermediateDirectories: true)
+                try FileManager.default.createDirectory(at: location, withIntermediateDirectories: true)
             }
             let stashMode = record?.backend == .file ? AuthStorage$Codex.Mode.file : live.mode
             let stash = try AuthStorage$Codex(home: stashHome, mode: stashMode)
-            guard let stashOwner = reusedOwner ?? DirectoryIdentity.capture(stash.home) else { throw Failure.busy }
-            let checksKeyring = reusedOwner != nil || stashMode.usesKeyring
+            guard let stashOwner = DirectoryIdentity.capture(stash.home) else { throw Failure.busy }
             try requireIdle(stash)
             let previousStash = try stash.load(verifyingOwner: true)
-            func validateStash() throws {
-                guard try matchesLocation(stash, home: stashHome, owner: stashOwner) else { throw Failure.busy }
-                if formerStash, try !inactiveStashMatches(stash, owner: stashOwner, primary: record, checkingKeyring: checksKeyring) {
-                    throw Failure.busy
-                }
-            }
-            guard try checkedRecord(record, storage: live, home: baseHome, owner: owner).matches else { throw Failure.busy }
-            try validateStash()
+            guard try checkedRecord(record, storage: live, home: baseHome, owner: owner).matches,
+                  try matchesLocation(stash, home: stashHome, owner: stashOwner) else { throw Failure.busy }
             let validateBackup = {
-                guard try checkedRecord(record, storage: live, home: baseHome, owner: owner).matches else { throw Failure.busy }
-                try validateStash()
+                guard try checkedRecord(record, storage: live, home: baseHome, owner: owner).matches,
+                      try matchesLocation(stash, home: stashHome, owner: stashOwner) else { throw Failure.busy }
                 let current = try stash.load(verifyingOwner: true)
                 guard current?.backend == previousStash?.backend,
                       current.flatMap({ authIdentity($0.data) }) == previousStash.flatMap({ authIdentity($0.data) }),
@@ -2435,12 +2496,16 @@ enum AuthSwap$Codex {
                 try requireNativeLocation(live, owner: owner)
             }
             if let payload { try stash.save(payload, backend: record?.backend, replacing: previousStash, validating: validateBackup) }
-            else if formerStash { try validateBackup() }
             else { try stash.delete(validating: validateBackup) }
             // A CLI re-login into our internal backup must use that same backend.
             try ("cli_auth_credentials_store = \"" + stashMode.rawValue + "\"\n")
                 .write(to: stash.home.appendingPathComponent("config.toml"), atomically: true, encoding: .utf8)
             UserDefaults.standard.set(stashMode.rawValue, forKey: stashStoreKey)
+            if createsStash {
+                var state = recoveredBackupState
+                state["unexposedStashHome"] = location.path
+                UserDefaults.standard.set(state, forKey: recoveredBackupKey)
+            }
             return record
         }
         let proof = try sourceProof()
@@ -2752,11 +2817,13 @@ enum AuthSwap$Codex {
         if restore || columnID == defaultColumnID {
             let base = try storage(at: baseHome)
             var baseOwner = DirectoryIdentity.capture(base.home)
-            let formerStash = !restore && isFormerStash
-            let inactiveOwner = formerStash ? try reusableInactiveStash(primary: removalRecord, native: base, owner: baseOwner) : nil
-            let cleansBackup = !formerStash || inactiveOwner != nil
-            let backup = try cleansBackup ? storage(at: stashHome) : AuthStorage$Codex(home: stashHome, mode: .file)
-            let backupOwner = inactiveOwner ?? DirectoryIdentity.capture(backup.home)
+            let retiredFormer = restore ? false : try retireFormerStash()
+            let location = stashHome
+            let backupOwner = DirectoryIdentity.capture(location)
+            let vacantReservation = backupOwner == nil && recoveredBackupState["stashHome"] as? String == location.path
+                && DirectoryIdentity.missingPath(location) != nil
+            let cleansBackup = restore || (!retiredFormer && !vacantReservation)
+            let backup = try cleansBackup ? storage(at: location) : AuthStorage$Codex(home: location, mode: .file)
             if cleansBackup { try requireRemovalOwners(backup) }
             try requireIdle(base)
             if cleansBackup { try requireIdle(backup) }
@@ -2790,9 +2857,6 @@ enum AuthSwap$Codex {
                     }
                 }
                 let primary = cleansBackup ? try backup.load(verifyingOwner: true) : nil
-                if formerStash, let primary, !AuthStorage$Codex.sameCredentials(primary.data, removalRecord?.data) {
-                    throw Failure.busy
-                }
                 if let activation {
                     guard AuthStorage$Codex.sameCredentials(primary?.data, activation.published?.data),
                           primary?.backend == activation.published?.backend else {
@@ -2873,7 +2937,7 @@ enum AuthSwap$Codex {
             generations[key] = UUID()
             if let renewal = renewals.removeValue(forKey: key) { renewalRecoveries[renewal.id] = nil }
         }
-        if let columnID, columnID.hasPrefix(recoveredBackupIDPrefix) {
+        if let columnID, isRecoveredBackupColumn(columnID) {
             var state = recoveredBackupState
             var entries = state["profiles"] as? [String: [String: String]] ?? [:]
             let id = String(columnID.dropFirst(recoveredBackupIDPrefix.count))

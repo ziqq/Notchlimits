@@ -6,9 +6,40 @@ import Foundation
 struct Discovery$Real: AccountDiscovery {
 
     func discover() -> [DiscoveredAccount] {
+        discover(knownAccounts: []).accounts
+    }
+
+    func discover(knownAccounts: [DiscoveredAccount]) -> AccountDiscoveryResult {
         CLISelection$Claude.recoverInterruptedRetirement()
         AppSwitcher$Claude.recoverInterruptedRemovals()
-        return claudeAccounts() + codexAccounts() + kimiAccounts() + grokAccounts()
+        let claudeItems = AuthStorage$Claude.discoveredItems()
+        let claude = claudeAccounts(claudeItems.items)
+        var unavailable = Set(claude.filter { $0.claudePrimaryOwner == .unavailable }.map(\.id))
+        if !claudeItems.keychainAvailable {
+            let foundIDs = Set(claude.map(\.id))
+            unavailable.formUnion(knownAccounts.filter { $0.provider == .claude && !foundIDs.contains($0.id) }.map(\.id))
+        }
+        let recoveredPrimary = AuthSwap$Codex.recoverPrimaryReturnForDiscovery()
+        let knownKeyringColumns = Set(knownAccounts.filter { $0.codexLogin == .keyring }.map(\.id))
+        let codex = codexAccounts(resumeCleanup: recoveredPrimary, knownKeyringColumns: knownKeyringColumns,
+                                  unavailable: &unavailable)
+        let codexIDs = Set(codex.map(\.id))
+        for account in knownAccounts where !codexIDs.contains(account.id) && !unavailable.contains(account.id) {
+            guard case .codexHome(let home) = account.source else { continue }
+            if !recoveredPrimary && AuthSwap$Codex.isRecoveredBackupColumn(account.id) {
+                // Deferred replay can omit a readable stage or a retained copy.
+                unavailable.insert(account.id)
+            } else {
+                switch AuthSwap$Codex.discoveredLogin(columnID: account.id, home: home) {
+                case .unavailable: unavailable.insert(account.id)
+                case .fallbackWhileKeyringUnavailable where knownKeyringColumns.contains(account.id):
+                    unavailable.insert(account.id)
+                default: break
+                }
+            }
+        }
+        return AccountDiscoveryResult(accounts: claude + codex + kimiAccounts() + grokAccounts(),
+                                      unavailable: unavailable)
     }
 
     private func kimiAccounts() -> [DiscoveredAccount] {
@@ -60,8 +91,8 @@ struct Discovery$Real: AccountDiscovery {
             .map { ($0.lastPathComponent, $0) }
     }
 
-    private func claudeAccounts() -> [DiscoveredAccount] {
-        AuthStorage$Claude.items()
+    private func claudeAccounts(_ items: [(service: String, modified: Date?)]) -> [DiscoveredAccount] {
+        items
             // Записи без входа (их пишет голый `claude`) — не аккаунты.
             .filter { !AuthStorage$Claude.isKnownNoLogin(service: $0.service, modified: $0.modified) }
             .map(\.service)
@@ -84,21 +115,33 @@ struct Discovery$Real: AccountDiscovery {
             }
     }
 
-    private func codexAccounts() -> [DiscoveredAccount] {
-        let recoveredPrimary = AuthSwap$Codex.recoverPrimaryReturnForDiscovery()
+    private func codexAccounts(resumeCleanup: Bool, knownKeyringColumns: Set<String>,
+                               unavailable: inout Set<String>) -> [DiscoveredAccount] {
         // id — стабильный идентификатор колонки, name — подпись в заголовке.
         // Переименование основного профиля не должно ронять кэш и уведомления.
         var homes: [(id: String, name: String, url: URL, login: AuthStorage$Codex.LoginSelection)] = []
 
-        let defaultHome = AuthSwap$Codex.baseHome
-        if let login = AuthSwap$Codex.discoveredLogin(columnID: AuthSwap$Codex.defaultColumnID, home: defaultHome) {
-            homes.append((id: AuthSwap$Codex.defaultColumnID,
-                          name: ProfileDirectories.primaryName, url: defaultHome, login: login))
+        func add(id: String, name: String, home: URL) {
+            let login: AuthStorage$Codex.LoginSelection
+            switch AuthSwap$Codex.discoveredLogin(columnID: id, home: home) {
+            case .present(let selected):
+                login = selected
+            case .fallbackWhileKeyringUnavailable(let fallback):
+                if knownKeyringColumns.contains(id) { unavailable.insert(id) }
+                login = fallback
+            case .absent: return
+            case .unavailable:
+                unavailable.insert(id)
+                return
+            }
+            homes.append((id: id, name: name, url: home, login: login))
         }
+        let defaultHome = AuthSwap$Codex.baseHome
+        add(id: AuthSwap$Codex.defaultColumnID, name: ProfileDirectories.primaryName, home: defaultHome)
 
         let managedDirectories = ProfileDirectories.codexProfiles()
         let recovered = AuthSwap$Codex.recoveredBackupDiscovery(managedDirectories: managedDirectories,
-                                                               resumeCleanup: recoveredPrimary)
+                                                               resumeCleanup: resumeCleanup)
         let managed = managedDirectories.filter {
             !recovered.reservedPaths.contains(AuthStorage$Codex.canonicalPath($0))
         }.map { directory in
@@ -109,9 +152,7 @@ struct Discovery$Real: AccountDiscovery {
             // account, with projects and threads that profile removal must preserve.
             guard !AuthSwap$Codex.isBaseHome(directory),
                   !AuthSwap$Codex.isPrimaryBackup(directory) else { continue }
-            let folder = directory.lastPathComponent
-            guard let login = AuthSwap$Codex.discoveredLogin(columnID: id, home: directory) else { continue }
-            homes.append((id: id, name: folder, url: directory, login: login))
+            add(id: id, name: directory.lastPathComponent, home: directory)
         }
 
         return homes.map { home in

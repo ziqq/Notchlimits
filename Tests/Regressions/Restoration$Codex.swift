@@ -71,7 +71,7 @@ enum Restoration$Codex {
             case "audit-file-transfer-restart": try auditFileTransferRestart(occupied: parts[1] == "occupied")
             case "audit-file-return": try auditFileReturn(mode: parts[1], removing: parts[2] == "remove")
             case "audit-file-publication": try auditFilePublication(mode: parts[1], cut: parts.last == "cut")
-            case "audit-file-publication-restart": try auditFilePublicationRestart(removeNewFile: parts.last == "remove-file")
+            case "audit-file-publication-restart": try auditFilePublicationRestart(change: parts.dropFirst().first)
             case "audit-paired-return": try auditPairedReturn(mode: parts[1], phase: parts.count > 2 ? parts[2] : "ready")
             case "audit-paired-return-restart": try auditPairedReturnRestart(phase: parts[1])
             case "audit-independent-staged-removal": try auditIndependentStagedRemoval()
@@ -80,6 +80,7 @@ enum Restoration$Codex {
             case "migration": try backupMigration(operation: parts[1], mode: parts[2], phase: parts[3])
             case "routing": try routing(returning: parts[1] == "return", foreign: parts[2] == "foreign")
             case "inactive-stash": try inactiveStash(action: parts[1], mode: parts[2], reloginMode: parts[3], unavailable: parts.last == "unavailable")
+            case "unexposed-stash": try unexposedStash(mode: parts[1])
             case "incoming-selection": try incomingSelection(mode: parts[1], replaced: parts[2] == "replaced")
             case "incoming-rotation": try incomingRotation(mode: parts[1])
             default: try restoration(kind: parts[0], mode: parts[1], phase: parts[2], change: parts[3])
@@ -697,9 +698,51 @@ enum Restoration$Codex {
         guard let original = try AuthSwap$Codex.authData(home: native),
               let selection = try AuthSwap$Codex.authData(home: selected) else { throw Failure(description: "Missing fixture login") }
         try AuthSwap$Codex.activate(columnID: selectedID, home: selected)
-        let formerStash = AuthSwap$Codex.stashHome
+        if action == "retry" {
+            Fixture.failDefaultsSynchronization = true
+            for _ in 0..<2 {
+                try expect((try? AuthSwap$Codex.loginHome(columnID: AuthSwap$Codex.defaultColumnID, home: native)) == nil,
+                           "Terminal received the backup route before its handoff was durable")
+            }
+            Fixture.failDefaultsSynchronization = false
+        }
+        let formerStash = try AuthSwap$Codex.loginHome(columnID: AuthSwap$Codex.defaultColumnID, home: native)
+        try expect(formerStash.path == AuthSwap$Codex.stashHome.path, "Terminal did not receive the parked primary's path")
         try AuthSwap$Codex.restoreDefault()
         try expect(try AuthSwap$Codex.authData(home: native) == original, "Fixture did not return the primary")
+
+        if action == "recreated" {
+            try manager.removeItem(at: formerStash)
+            _ = Discovery$Real().discover()
+            try expect(AuthSwap$Codex.stashHome.path != formerStash.path, "An absent, issued backup was not retired")
+            let unrelated = Fixture.root.appendingPathComponent("unrelated-former-stash-target")
+            try login(unrelated, name: "unrelated-symlink-owner", mode: reloginMode)
+            let unrelatedLogin = try AuthSwap$Codex.authData(home: unrelated)
+            try manager.createSymbolicLink(at: formerStash, withDestinationURL: unrelated)
+            try expect(try !visibleLogins().contains(where: { $0 == unrelatedLogin }), "Discovery followed a symlink at the former backup path")
+            try manager.removeItem(at: formerStash)
+        }
+
+        var primaryAfterSwitch = original
+        if action == "late-switch" || action == "retry" {
+            try login(native, name: "new-primary", mode: mode)
+            guard let replacement = try AuthSwap$Codex.authData(home: native) else { throw Failure(description: "Missing new primary") }
+            primaryAfterSwitch = replacement
+            if action == "retry" {
+                Fixture.beforeDefaultsSynchronization = {
+                    let state = UserDefaults.standard.dictionary(forKey: "codexAppRecoveredBackups")
+                    Fixture.failDefaultsSynchronization = state?["formerStashHome"] == nil
+                }
+                for _ in 0..<2 {
+                    try expect((try? AuthSwap$Codex.activate(columnID: selectedID, home: selected)) == nil
+                               && AuthSwap$Codex.stashHome.path == formerStash.path,
+                               "Switch retried without durably retiring the former backup")
+                }
+                Fixture.beforeDefaultsSynchronization = nil
+                Fixture.failDefaultsSynchronization = false
+            }
+            try AuthSwap$Codex.activate(columnID: selectedID, home: selected)
+        }
 
         // A Terminal login already started against the parked primary can
         // finish after the primary has returned to its original CODEX_HOME.
@@ -715,19 +758,45 @@ enum Restoration$Codex {
             }
             try AccountRemoval.remove(primary)
             try expect(try AuthSwap$Codex.authData(home: native) == nil, "Primary removal did not sign out the primary")
-        } else {
-            try AuthSwap$Codex.activate(columnID: selectedID, home: selected)
+        } else if action == "switch" || action == "late-switch" || action == "retry" {
+            if action == "switch" { try AuthSwap$Codex.activate(columnID: selectedID, home: selected) }
             try expect(AuthSwap$Codex.activeColumnID == selectedID && (try AuthSwap$Codex.authData(home: native)) == selection,
                        "The selected profile did not become active")
-            try expect(try AuthSwap$Codex.authData(columnID: AuthSwap$Codex.defaultColumnID, home: native) == original,
+            try expect(try AuthSwap$Codex.authData(columnID: AuthSwap$Codex.defaultColumnID, home: native) == primaryAfterSwitch,
                        "The new stash did not keep the primary login")
+        } else {
+            try expect(try AuthSwap$Codex.authData(home: native) == original, "Background discovery changed the primary login")
         }
         RestorationSignals.keychainSearchUnavailable = false
 
-        try expect(try AuthSwap$Codex.authData(home: formerStash) == relogin && visibleLogins().filter { $0 == relogin }.count == 1,
+        try expect(try visibleLogins().filter { $0 == relogin }.count == 1 && AuthSwap$Codex.authData(home: formerStash) == relogin,
                    "The independent login in the former stash was lost or hidden")
         try expect(AuthSwap$Codex.stashHome.path != formerStash.path && (try Data(contentsOf: config)) == originalConfig,
                    "The former stash was reused or its storage mode changed")
+        if action == "recreated" {
+            let pinned = formerStash.appendingPathExtension("pinned-owner")
+            try manager.moveItem(at: formerStash, to: pinned)
+            try login(formerStash, name: "replacement-after-pin", mode: reloginMode)
+            let replacement = try AuthSwap$Codex.authData(home: formerStash)
+            try expect(try !visibleLogins().contains(where: { $0 == replacement }) && AuthSwap$Codex.authData(home: pinned) == relogin,
+                       "Discovery rebound a pinned former backup to a replacement owner")
+        }
+    }
+
+    private static func unexposedStash(mode: String) throws {
+        let native = AuthSwap$Codex.baseHome
+        let selected = ProfileDirectories.codexRoot.appendingPathComponent("selected-reusable-stash")
+        let selectedID = AuthSwap$Codex.profileColumnID(selected.lastPathComponent)
+        try login(native, name: "primary-reusable-stash", mode: mode)
+        try login(selected, name: "selected-profile", mode: "file")
+        let stash = AuthSwap$Codex.stashHome
+        for _ in 0..<3 {
+            try AuthSwap$Codex.activate(columnID: selectedID, home: selected)
+            try AuthSwap$Codex.restoreDefault()
+            _ = Discovery$Real().discover()
+            try expect(AuthSwap$Codex.stashHome.path == stash.path && AuthSwap$Codex.recoveredBackupHomes().isEmpty,
+                       "Ordinary switching registered an unexposed backup as a recovery")
+        }
     }
 
     private static func incomingSelection(mode: String, replaced: Bool) throws {
@@ -2032,14 +2101,14 @@ enum Restoration$Codex {
         try expect(reached && preserved, "Keychain publication removed a newer independent file login")
     }
 
-    private static func auditFilePublicationRestart(removeNewFile: Bool) throws {
+    private static func auditFilePublicationRestart(change: String?) throws {
         let data = try Data(contentsOf: Fixture.root.appendingPathComponent("cycle-restart.plist"))
         let state = try PropertyListSerialization.propertyList(from: data, format: nil) as! [String: Any]
         for (key, value) in state["defaults"] as! [String: Any] { UserDefaults.standard.set(value, forKey: key) }
         Fixture.codexKeychain = state["keychain"] as! [String: Data]
         Fixture.codexHome = state["home"] as? String
         let source = URL(fileURLWithPath: state["backup"] as! String, isDirectory: true)
-        if removeNewFile {
+        if change == "remove-file" {
             try Fixture.codexMode(source, "file")
             let key = Fixture.codexKey(source)
             RestorationSignals.unavailableKey = key
@@ -2057,9 +2126,42 @@ enum Restoration$Codex {
                        "The old fallback reappeared after removing the independent file login")
             return
         }
+
+        let stageKey = "codexAppReturnedStage"
+        let prior = UserDefaults.standard.dictionary(forKey: stageKey) as? [String: [String: [String: String]]] ?? [:]
+        guard let (stagedPath, _) = prior.first(where: { $0.value["stage"]?["publishedLogin"] != nil }),
+              var published = state["previous"] as? Data else { throw Failure(description: "Missing staged file or published Keychain login") }
+        if change == "legacy-refresh" || change == "legacy-exact" {
+            var oldJournal = prior
+            oldJournal[stagedPath]?["stage"]?["publishedGrant"] = nil
+            UserDefaults.standard.set(oldJournal, forKey: stageKey)
+        }
+        if change == "access-refresh" || change == "legacy-refresh" {
+            let root = try JSONSerialization.jsonObject(with: published) as! [String: Any]
+            let grant = (root["tokens"] as! [String: Any])["refresh_token"] as! String
+            let renewed = OAuth$Codex.Tokens(idToken: nil, accessToken: Fixture.accessToken(expiresAt: 123_456), refreshToken: nil)
+            guard let refreshed = AuthSwap$Codex.renewedAuth(published, usedRefreshToken: grant, tokens: renewed, now: Date()) else {
+                throw Failure(description: "Could not refresh the published access token")
+            }
+            published = refreshed
+        }
+        if change == "independent" {
+            let replacement = Fixture.root.appendingPathComponent("new-independent-keychain-owner")
+            try Fixture.codexLogin(replacement, account: "different-keychain-owner", mode: "file")
+            published = try Data(contentsOf: replacement.appendingPathComponent("auth.json"))
+        }
+        Fixture.codexKeychain[Fixture.codexKey(source)] = published
         let logins = try visibleLogins()
-        try expect(!logins.contains(state["primary"] as! Data), "The old fallback of a sleeping profile reappeared after restart")
-        try expect(try AuthSwap$Codex.authData(home: source) == state["previous"] as? Data,
+        let stagedFile = URL(fileURLWithPath: stagedPath).appendingPathComponent("auth.json")
+        let old = state["primary"] as! Data
+        try expect(logins.filter { $0 == old }.count == (change == "independent" ? 1 : 0),
+                   "Replay exposed a retired fallback or hid an independent login")
+        if change == "legacy-refresh" {
+            try expect(try Data(contentsOf: stagedFile) == old, "An ambiguous legacy fallback was discarded")
+        } else if change != "independent" {
+            try expect(!manager.fileExists(atPath: stagedFile.path), "The verified old fallback was not retired")
+        }
+        try expect(try AuthSwap$Codex.authData(home: source) == published,
                    "Recovery changed the verified Keychain publication in the sleeping profile")
         try expect(try Data(contentsOf: source.appendingPathComponent("auth.json")) == state["updated"] as? Data,
                    "Recovery changed the independent file login in the sleeping profile")

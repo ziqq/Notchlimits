@@ -14,6 +14,7 @@ enum AccountRemoval {
         fileprivate let directoryWasMissing: Bool
         fileprivate let matches: (URL) -> Bool
         fileprivate let matchesKeychain: (URL) -> Bool
+        fileprivate let matchesFallback: (URL) -> Bool
     }
 
     static func claudeActionLogin(for account: DiscoveredAccount) -> ClaudeActionLogin? {
@@ -22,6 +23,7 @@ enum AccountRemoval {
             ?? ProfileDirectories.home.appendingPathComponent(".claude")
         let directoryOwner = DirectoryIdentity.capture(directory)
         let wasMissing = DirectoryIdentity.missingPath(directory) != nil
+        let matchesFallback = AuthStorage$Claude.captureRemovalFallback(in: directory)
         let revisionIsCurrent = AuthStorage$Claude.captureSelectionRevision(for: service)
         let expected = AuthStorage$Claude.desktopLoginProof(service: service, directory: directory, keychainOnly: false)
         let opaque = expected?.opaqueKeychain ?? (expected == nil ? AuthStorage$Claude.removalKeychainProof(service: service) : nil)
@@ -53,7 +55,7 @@ enum AccountRemoval {
             // The primary lock may have created a previously missing directory.
             if wasMissing { return observed.login == expected.login && observed.stub == expected.stub }
             return observed == expected
-        }, matchesKeychain: matchesKeychain)
+        }, matchesKeychain: matchesKeychain, matchesFallback: matchesFallback)
     }
 
     enum Failure: LocalizedError {
@@ -185,11 +187,16 @@ enum AccountRemoval {
                         guard expectedClaudeLogin?.matchesKeychain(directory) != false else { throw Failure.busy }
                         try validate()
                     }
+                    func validateSelectedFallback(in directory: URL) throws {
+                        guard expectedClaudeLogin?.matchesFallback(directory) != false else { throw Failure.busy }
+                        try validate()
+                    }
                     let shared = owners.contains { $0 != service }
                         || service != AuthStorage$Claude.baseService && ProfileDirectories.isClaudeBase(owner)
                     // A file-only login cannot claim the common fallback after
                     // another Keychain owner has appeared, including native main.
                     guard !shared || owners.contains(service) else { throw Failure.busy }
+                    if !shared { try validateSelectedFallback(in: owner) }
                     var retainedFile: DirectoryIdentity?
                     let recoveryService = !shared && directory?.path.hasPrefix(ProfileDirectories.claudeRoot.path + "/") == true
                         ? service : nil
@@ -218,6 +225,7 @@ enum AccountRemoval {
                                 try deleteClaudeCredentials(service: service, configDir: owner, isolateFallback: true,
                                                             fallbackProof: nativeFallback?.proof, fallbackName: nativeFallback?.name,
                                                             validating: validate,
+                                                            validatingFallback: { try validateSelectedFallback(in: owner) },
                                                             validatingKeychain: { try validateSelectedKeychain(in: owner) })
                             } else {
                                 var fallbackProof: String?
@@ -225,6 +233,7 @@ enum AccountRemoval {
                                                          move: { try move($0, $1) },
                                                          beforeStaging: { source, staged in
                                     guard expectedClaudeLogin?.matches(owner) != false else { throw Failure.busy }
+                                    try validateSelectedFallback(in: source)
                                     try recordMove(staged)
                                     fallbackProof = try beforeMove(source, staged)
                                 }, restoringClaudeFile: recordDesktopRollback,
@@ -234,6 +243,7 @@ enum AccountRemoval {
                                     try deleteClaudeCredentials(service: service, configDir: moved, isolateFallback: isolated,
                                                                 fallbackProof: fallbackProof,
                                                                 validating: validate,
+                                                                validatingFallback: { try validateSelectedFallback(in: moved ?? owner) },
                                                                 validatingKeychain: { try validateSelectedKeychain(in: moved ?? owner) })
                                 }
                             }
@@ -565,18 +575,19 @@ enum AccountRemoval {
     private static func deleteClaudeCredentials(service: String, configDir: URL?, isolateFallback: Bool, fallbackProof: String?,
                                                 fallbackName: String? = nil,
                                                 validating validate: () throws -> Void,
+                                                validatingFallback validateFallback: () throws -> Void,
                                                 validatingKeychain validateKeychain: () throws -> Void) throws {
         let file = configDir?.appendingPathComponent(".credentials.json") ?? AuthStorage$Claude.credentialFile(service: service)
         let staged = isolateFallback ? configDir : nil
         let backup = staged == nil
             ? try file.flatMap { FileManager.default.fileExists(atPath: $0.path) ? try Data(contentsOf: $0) : nil } : nil
         // An unlink failure must leave Keychain and pending grants untouched.
+        try validateFallback()
         if let staged {
             if let fallbackProof {
-                try isolateClaudeFallback(in: staged, matching: fallbackProof, named: fallbackName, validating: validate)
+                try isolateClaudeFallback(in: staged, matching: fallbackProof, named: fallbackName, validating: validateFallback)
             } else if let file, DirectoryIdentity.missingPath(file) == nil { throw Failure.busy }
         } else if let file, backup != nil {
-            try validate()
             try FileManager.default.removeItem(at: file)
         }
         do {

@@ -30,8 +30,7 @@ enum DefaultsMigration {
         legacy.filter { existing[$0.key] == nil }
     }
 
-    /// Copy settings to escaped profile IDs once, preserving existing values.
-    /// Keep the original entries: a legacy ID can still belong to `default`.
+    /// Copy settings from legacy IDs that cannot belong to another profile.
     static func migrateCodexProfileSettingsIfNeeded(defaults: UserDefaults = .standard) {
         let doneKey = "migration.codexProfileSettingsEscaped"
         guard !defaults.bool(forKey: doneKey) else { return }
@@ -42,8 +41,13 @@ enum DefaultsMigration {
         var names = oldNames
         for directory in ProfileDirectories.codexProfiles() {
             let name = directory.lastPathComponent
-            guard name.hasPrefix("profile:") else { continue }
+            let prefix = "profile:"
+            guard name.hasPrefix(prefix) else { continue }
             let legacyID = "codex:\(name)"
+            // The same key can already belong to an escaped ID, even when
+            // its profile directory is currently missing.
+            let otherName = String(name.dropFirst(prefix.count))
+            guard AuthSwap$Codex.profileColumnID(otherName) != legacyID else { continue }
             let currentID = AuthSwap$Codex.profileColumnID(name)
             if oldHidden.contains(legacyID) { hidden.insert(currentID) }
             if names[currentID] == nil, let name = oldNames[legacyID] {

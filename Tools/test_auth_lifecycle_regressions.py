@@ -325,3 +325,19 @@ class AuthenticationLifecycleRegressions(unittest.TestCase):
 
     def test_usage_warm_unchanged_login_while_keychain_busy(self):
         self.check_warm_keychain("busy")
+
+    def test_opening_panel_does_not_poll_fresh_usage_hidden_by_busy_keychain(self):
+        self.check_warm_keychain("panel-busy")
+
+    def test_opening_panel_does_not_poll_fresh_usage_without_persisted_cache(self):
+        self.check_scenario("usage:claude:keyring:warm-panel-busy-no-cache")
+
+    def test_usage_metadata_outage_preserves_history_until_ownership_is_known(self):
+        for phase in ("metadata-continue", "metadata-logout"):
+            self.check_warm_keychain(phase)
+
+    def test_usage_metadata_outage_keeps_known_keychain_epoch_when_auto_fallback_exists(self):
+        self.check_scenario("usage:codex:auto:warm-metadata-fallback")
+
+    def test_incomplete_primary_return_discovery_preserves_recovery_usage(self):
+        self.check_scenario("usage-recovery-scan")
