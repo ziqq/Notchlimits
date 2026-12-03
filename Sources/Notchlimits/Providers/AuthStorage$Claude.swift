@@ -219,7 +219,8 @@ enum AuthStorage$Claude {
         discoveredItems().items
     }
 
-    static func discoveredItems() -> (items: [(service: String, modified: Date?)], keychainAvailable: Bool) {
+    static func discoveredItems() -> (items: [(service: String, modified: Date?)], keychainAvailable: Bool,
+                                      profilesAvailable: Bool, unavailableFallbacks: Set<String>) {
         var found: [String: Date?] = [:]
         let keychain = keychainItems()
         for item in keychain ?? [] {
@@ -229,11 +230,16 @@ enum AuthStorage$Claude {
         }
         // Native macOS login falls back to this file when Keychain rejects a write.
         // Discovery inspects metadata only, just like Keychain enumeration.
+        let profiles = ProfileDirectories.claudeProfileInventory()
         let directories = [ProfileDirectories.home.appendingPathComponent(".claude")]
-            + ProfileDirectories.claudeProfiles().filter { !ProfileDirectories.isClaudeBase($0) }
+            + (profiles ?? []).filter { !ProfileDirectories.isClaudeBase($0) }
+        var unavailableFallbacks: Set<String> = []
         for directory in directories {
             let file = directory.appendingPathComponent(".credentials.json")
-            guard let attributes = try? FileManager.default.attributesOfItem(atPath: file.path) else { continue }
+            guard let attributes = try? FileManager.default.attributesOfItem(atPath: file.path) else {
+                if DirectoryIdentity.missingPath(file) == nil { unavailableFallbacks.insert(directory.path) }
+                continue
+            }
             let service: String
             if directory == directories[0] {
                 // Suppress only the unchanged fallback retained by explicit
@@ -263,7 +269,7 @@ enum AuthStorage$Claude {
                 if rhs.service == baseService { return false }
                 return lhs.service < rhs.service
             }
-        return (items, keychain != nil)
+        return (items, keychain != nil, profiles != nil, unavailableFallbacks)
     }
 
     /// nil means ownership metadata is unavailable; destructive callers must defer.
@@ -601,10 +607,10 @@ enum AuthStorage$Claude {
     private static var interactionSuppressed = false
 
     /// Cache verification runs on the UI thread and must not wait for a Keychain prompt.
-    static func withAvailableKeychainLock<T>(_ operation: () -> T?) -> T? {
+    static func withAvailableKeychainLock<T>(_ operation: () throws -> T?) rethrows -> T? {
         guard interactionLock.try() else { return nil }
         defer { interactionLock.unlock() }
-        return operation()
+        return try operation()
     }
 
     /// Claude uses classic login Keychain items. LAContext's interaction flag
@@ -617,7 +623,12 @@ enum AuthStorage$Claude {
     /// Admission can read other items while a mutation owns the interaction gate.
     static func access<T>(interactive: Bool, unavailable: () throws -> T,
                           _ operation: () throws -> T) rethrows -> T {
-        interactionLock.lock()
+        // Recovery and ownership checks on the UI thread can retry later.
+        if !interactive && Thread.isMainThread {
+            guard interactionLock.try() else { return try unavailable() }
+        } else {
+            interactionLock.lock()
+        }
         defer { interactionLock.unlock() }
         guard !interactive, !interactionSuppressed else { return try operation() }
         var allowed: DarwinBoolean = false
@@ -972,22 +983,34 @@ enum ProfileDirectories {
     }
 
     static func claudeProfiles() -> [URL] {
+        claudeProfileInventory() ?? []
+    }
+
+    static func claudeProfileInventory() -> [URL]? {
         // Foundation enumeration can reject a symlink as its root. Enumerate
         // the physical directory but retain the original CLI config spelling.
-        subdirectories(of: claudeRoot.resolvingSymlinksInPath()).map {
+        subdirectoryInventory(of: claudeRoot.resolvingSymlinksInPath())?.map {
             claudeRoot.appendingPathComponent($0.lastPathComponent, isDirectory: true)
         }
     }
     static func codexProfiles() -> [URL] {
-        subdirectories(of: codexRoot.resolvingSymlinksInPath()).map {
+        codexProfileInventory() ?? []
+    }
+
+    static func codexProfileInventory() -> [URL]? {
+        subdirectoryInventory(of: codexRoot.resolvingSymlinksInPath())?.map {
             codexRoot.appendingPathComponent($0.lastPathComponent, isDirectory: true)
         }
     }
 
     static func subdirectories(of root: URL) -> [URL] {
+        subdirectoryInventory(of: root) ?? []
+    }
+
+    private static func subdirectoryInventory(of root: URL) -> [URL]? {
         guard let entries = try? FileManager.default.contentsOfDirectory(
             at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]
-        ) else { return [] }
+        ) else { return DirectoryIdentity.missingPath(root) == nil ? nil : [] }
         return entries
             .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
             .sorted { $0.lastPathComponent < $1.lastPathComponent }

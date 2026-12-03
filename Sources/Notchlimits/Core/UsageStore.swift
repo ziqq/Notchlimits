@@ -68,23 +68,32 @@ final class UsageStore: ObservableObject {
     }
 
     /// Rescan profiles and verify the owners of displayed usage.
-    /// Keychain discovery runs at most once every 30 seconds outside forced refreshes.
+    /// Retry an incomplete scan on the polling tick, otherwise wait 30 seconds.
     func rediscover(force: Bool = false) {
         let now = Date()
-        if !force, let last = lastDiscovery, now.timeIntervalSince(last) < 30 { return }
+        let interval: TimeInterval = unavailableAccounts.isEmpty ? 30 : 5
+        if !force, let last = lastDiscovery, now.timeIntervalSince(last) < interval { return }
         lastDiscovery = now
 
         let snapshot = discovery.discover(knownAccounts: accounts)
-        let unavailable = snapshot.unavailable.intersection(accounts.map(\.id))
-        var found = snapshot.accounts.filter { !snapshot.unavailable.contains($0.id) }
+        var unresolved = snapshot.unavailable
+        var usageOwners: [String: AuthSwap$Codex.UsageOwner] = [:]
+        for account in snapshot.accounts where !unresolved.contains(account.id) {
+            guard case .codexHome(let home) = account.source else { continue }
+            guard let route = AuthSwap$Codex.usageOwnerIfAvailable(columnID: account.id, home: home),
+                  route.directory != nil || DirectoryIdentity.missingPath(URL(fileURLWithPath: route.path)) != nil,
+                  account.codexHomeOwner != nil || account.codexHomeMissingPath != nil else {
+                unresolved.insert(account.id)
+                continue
+            }
+            usageOwners[account.id] = route
+        }
+        let unavailable = unresolved.intersection(accounts.map(\.id))
+        var found = snapshot.accounts.filter { !unresolved.contains($0.id) }
         // Keep the last known identity until a complete scan can prove absence.
         for (index, account) in accounts.enumerated() where unavailable.contains(account.id) {
             found.insert(account, at: min(index, found.count))
         }
-        let usageOwners = Dictionary(uniqueKeysWithValues: found.compactMap { account -> (String, AuthSwap$Codex.UsageOwner)? in
-            guard !unavailable.contains(account.id), case .codexHome(let home) = account.source else { return nil }
-            return (account.id, AuthSwap$Codex.usageOwner(columnID: account.id, home: home))
-        })
         let accountsChanged = found != accounts || unavailable != unavailableAccounts || found.contains(where: {
             !unavailable.contains($0.id) && (runtime[$0.id] == nil || runtime[$0.id]?.codexUsageOwner != usageOwners[$0.id])
         })
@@ -102,6 +111,8 @@ final class UsageStore: ObservableObject {
         for (index, account) in found.enumerated() {
             if unavailable.contains(account.id), var column = columns.first(where: { $0.id == account.id }) {
                 Self.clearUsage(&column)
+                column.status = .unavailable
+                column.isActive = false
                 next.append(column)
                 continue
             }
@@ -120,6 +131,13 @@ final class UsageStore: ObservableObject {
                 retireUsage(account.id)
             }
             if !replaced, var existing = columns.first(where: { $0.id == account.id }) {
+                if existing.status == .unavailable {
+                    if let state = runtime[account.id], state.backoffStep > 0, state.nextDue > now {
+                        existing.status = .waiting(until: state.nextDue)
+                    } else {
+                        existing.status = .loading
+                    }
+                }
                 let cached = existing.updatedAt == nil ? cache.load(id: account.id) : nil
                 if existing.updatedAt != nil || cached != nil {
                     switch usageMatches(account, loginID: runtime[account.id]?.loginID, route: usageOwners[account.id]) {
@@ -357,10 +375,19 @@ final class UsageStore: ObservableObject {
         guard canPublishPoll(account.id, generation: generation) else { return }
         if let isCurrent = result.isCurrent {
             do {
-                guard try isCurrent() else {
+                let verified: Bool?
+                if case .claudeKeychain = account.source {
+                    verified = try AuthStorage$Claude.withAvailableKeychainLock { try isCurrent() }
+                } else {
+                    verified = try isCurrent()
+                }
+                guard verified == true else {
                     finish(account.id, generation: generation, outcome: .superseded)
                     return
                 }
+            } catch AuthSwap$Codex.Failure.busy {
+                finish(account.id, generation: generation, outcome: .superseded)
+                return
             } catch {
                 hideUsage(account.id)
                 finish(account.id, generation: generation, outcome: .failure(error.localizedDescription))

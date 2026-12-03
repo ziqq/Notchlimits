@@ -191,9 +191,16 @@ enum AuthSwap$Codex {
         try savePrimaryReturn(operation)
     }
 
-    static func recoverPrimaryReturnForDiscovery() -> Bool {
-        lock.lock()
+    /// Discovery runs on the main actor. A poll holding the swap lock may
+    /// itself be waiting for an interactive Keychain read.
+    static func withAvailableDiscoveryLock<T>(_ operation: () -> T) -> T? {
+        guard lock.try() else { return nil }
         defer { lock.unlock() }
+        return operation()
+    }
+
+    /// Called within withAvailableDiscoveryLock.
+    private static func recoverPrimaryReturnForDiscovery() -> Bool {
         do {
             try recoverPrimaryReturnLocked()
             return true
@@ -585,10 +592,23 @@ enum AuthSwap$Codex {
         return home
     }
 
-    static func recoveredBackupDiscovery(managedDirectories: [URL], resumeCleanup: Bool = true)
+    /// Called within withAvailableDiscoveryLock.
+    static func recoverForDiscovery(managedDirectories: [URL]?)
+        -> (profiles: [(id: String, home: URL)], reservedPaths: Set<String>, complete: Bool) {
+        // Keep the swap → Keychain order. Ordinary login metadata can still be
+        // listed while credential reads and journal replay are deferred.
+        if let result = AuthStorage$Claude.withAvailableKeychainLock({
+            let complete = recoverPrimaryReturnForDiscovery() && managedDirectories != nil
+            let backups = recoveredBackupDiscovery(managedDirectories: managedDirectories ?? [], resumeCleanup: complete)
+            return (backups.profiles, backups.reservedPaths, complete)
+        }) {
+            return result
+        }
+        return ([], Set(recoveredBackupHomes().map { $0.home.path }), false)
+    }
+
+    private static func recoveredBackupDiscovery(managedDirectories: [URL], resumeCleanup: Bool)
         -> (profiles: [(id: String, home: URL)], reservedPaths: Set<String>) {
-        lock.lock()
-        defer { lock.unlock() }
         resumeReturnedStages()
         discoverPreviouslySavedNativeLogins()
         if resumeCleanup {
@@ -1568,13 +1588,22 @@ enum AuthSwap$Codex {
     static func usageOwner(columnID: String, home: URL) -> UsageOwner {
         lock.lock()
         defer { lock.unlock() }
+        return usageOwnerLocked(columnID: columnID, home: home)
+    }
+
+    static func usageOwnerIfAvailable(columnID: String, home: URL) -> UsageOwner? {
+        guard lock.try() else { return nil }
+        defer { lock.unlock() }
+        return usageOwnerLocked(columnID: columnID, home: home)
+    }
+
+    private static func usageOwnerLocked(columnID: String, home: URL) -> UsageOwner {
         let path = homeKey(liveHome(columnID: columnID, home: home))
         return UsageOwner(path: path, directory: DirectoryIdentity.capture(URL(fileURLWithPath: path)))
     }
 
+    /// Called within withAvailableDiscoveryLock.
     static func discoveredLogin(columnID: String, home: URL) -> AuthStorage$Codex.DiscoveryLogin {
-        lock.lock()
-        defer { lock.unlock() }
         let live = liveHome(columnID: columnID, home: home)
         guard let source = try? storage(at: live) else { return .unavailable }
         let login = source.discoverLogin()
@@ -1646,7 +1675,7 @@ enum AuthSwap$Codex {
     }
 
     static func isCurrent(_ owner: LoginOwner, columnID: String, home: URL) throws -> Bool {
-        lock.lock()
+        try lockForUsageRead()
         defer { lock.unlock() }
         let live = liveHome(columnID: columnID, home: home)
         let path = homeKey(live)
@@ -2681,7 +2710,7 @@ enum AuthSwap$Codex {
     }
 
     static func authSnapshot(columnID: String, home: URL, verifyingOwner: Bool = false) throws -> AuthSnapshot? {
-        lock.lock()
+        try lockForUsageRead()
         defer { lock.unlock() }
         try recoverPrimaryReturnLocked()
         let key = homeKey(home)
@@ -2694,6 +2723,16 @@ enum AuthSwap$Codex {
         return AuthSnapshot(data: record.data, key: key, generation: generations[key],
                             columnGeneration: columnGenerations[columnID],
                             sourceKey: sourceKey, sourceGeneration: generations[sourceKey], sourceOwner: sourceOwner)
+    }
+
+    private static func lockForUsageRead() throws {
+        // The publication proof runs on the main actor after the provider's
+        // background poll. Contention cannot prove that the login changed.
+        if Thread.isMainThread {
+            guard lock.try() else { throw Failure.busy }
+        } else {
+            lock.lock()
+        }
     }
 
     static func isCurrent(_ snapshot: AuthSnapshot, columnID: String, home: URL) throws -> Bool {

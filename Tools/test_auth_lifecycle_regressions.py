@@ -341,3 +341,20 @@ class AuthenticationLifecycleRegressions(unittest.TestCase):
 
     def test_incomplete_primary_return_discovery_preserves_recovery_usage(self):
         self.check_scenario("usage-recovery-scan")
+
+    def test_file_discovery_errors_preserve_usage_until_confirmed_logout(self):
+        for provider in ("codex", "claude"):
+            with self.subTest(provider=provider):
+                self.check_scenario(f"usage:{provider}:file:warm-file-outage")
+
+    def test_opening_panel_does_not_wait_for_busy_codex_snapshot(self):
+        self.check_scenario("usage-panel-swap-busy")
+
+    def test_unavailable_profile_replaces_stale_relogin_status(self):
+        self.check_scenario("usage-unavailable-reauth")
+
+    def test_returning_profile_preserves_its_rate_limit_backoff(self):
+        self.check_scenario("usage-unavailable-backoff")
+
+    def test_claude_keychain_login_keeps_usage_when_managed_inventory_is_unreadable(self):
+        self.check_scenario("usage-claude-inventory-outage")

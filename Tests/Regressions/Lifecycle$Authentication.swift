@@ -16,6 +16,10 @@ private struct QueuedCodexUsage: UsageProvider {
     }
 }
 
+private struct ExpiredUsage: UsageProvider {
+    func fetch(_ account: DiscoveredAccount) async -> FetchOutcome { .reauth("Sign in again") }
+}
+
 @main
 enum Lifecycle$Authentication {
     static func main() async {
@@ -29,6 +33,10 @@ enum Lifecycle$Authentication {
             case "usage": try await usageLogin(codex: parts[1] == "codex", mode: parts[2], change: parts[3])
             case "usage-keychain-owner": try await queuedKeychainUsage(replaceOwner: parts[1] == "replace")
             case "usage-recovery-scan": try incompleteRecoveryDiscovery()
+            case "usage-panel-swap-busy": try await openPanelDuringCodexRead()
+            case "usage-unavailable-reauth": try await hideUnavailableRelogin()
+            case "usage-unavailable-backoff": try await preserveUsageBackoff()
+            case "usage-claude-inventory-outage": try await preserveManagedClaudeUsage()
             default: throw Failure(description: "Unknown authentication lifecycle scenario")
             }
         } catch { print("FAIL: \(error)"); exit(1) }
@@ -295,7 +303,8 @@ enum Lifecycle$Authentication {
         ThresholdNotifier().evaluate(column: seed)
         Fixture.notifications = []
         let metadataOutage = change.hasPrefix("warm-metadata")
-        let discovery: any AccountDiscovery = metadataOutage ? Discovery$Real() : RoutedUsageDiscovery(accountID: id)
+        let fileOutage = change == "warm-file-outage"
+        let discovery: any AccountDiscovery = metadataOutage || fileOutage ? Discovery$Real() : RoutedUsageDiscovery(accountID: id)
         let store = UsageStore(providers: [kind: provider], discovery: discovery)
         store.setCustomName("Preserved name", for: id)
         store.setHidden(id, hidden: true)
@@ -304,7 +313,10 @@ enum Lifecycle$Authentication {
         try expect(history(id, window) == [7, 12] && Fixture.refreshCalls == 0,
                    "The first completed production poll did not establish the original usage epoch")
 
-        if metadataOutage {
+        if fileOutage {
+            try checkUsageFileOutage(store, id: id, window: window, home: home, codex: codex)
+            return
+        } else if metadataOutage {
             try checkUsageMetadataOutage(store, id: id, window: window, home: home, codex: codex,
                                          logout: change == "warm-metadata-logout",
                                          fallback: change == "warm-metadata-fallback")
@@ -419,6 +431,166 @@ enum Lifecycle$Authentication {
         }
         try expect(store.customNames[id] == "Preserved name" && store.hidden.contains(id),
                    "Retiring usage removed the user's name or visibility preference")
+    }
+
+    @MainActor
+    private static func checkUsageFileOutage(_ store: UsageStore, id: String, window: String,
+                                             home: URL, codex: Bool) throws {
+        let previous = try currentUsageColumn(store, id: id)
+        let defaults = UserDefaults.standard
+        let epochs = defaults.dictionary(forKey: "usageLoginEpochs") as? [String: String]
+        let thresholds = defaults.dictionary(forKey: "notifiedThresholds") as? [String: String]
+        var outages: [(URL, mode_t)] = [(home, 0), (home, 0o111)]
+        if codex {
+            let config = home.appendingPathComponent("config.toml")
+            let manager = Foundation.FileManager.default
+            try manager.removeItem(at: config)
+            try manager.createSymbolicLink(at: config, withDestinationURL: home.appendingPathComponent("missing.toml"))
+            store.rediscover(force: true)
+            try expect(try currentUsageColumn(store, id: id).updatedAt == previous.updatedAt,
+                       "A missing configuration symlink target changed the default file login")
+            outages.append((ProfileDirectories.codexRoot, 0o111))
+        }
+        for (directory, permissions) in outages {
+            try expect(chmod(directory.path, permissions) == 0, "Could not restrict the fixture directory")
+            defer { _ = chmod(directory.path, 0o700) }
+            store.refreshStale()
+            let unavailable = try currentUsageColumn(store, id: id)
+            try expect(unavailable.status == .unavailable && !unavailable.hasData && store.account(for: id) == nil,
+                       "Restricted profile was removed, published or remained actionable")
+            try expect(UsageCache().load(id: id)?.updatedAt == previous.updatedAt && history(id, window) == [7, 12]
+                       && defaults.dictionary(forKey: "usageLoginEpochs") as? [String: String] == epochs
+                       && defaults.dictionary(forKey: "notifiedThresholds") as? [String: String] == thresholds,
+                       "Restricted access retired the existing login's usage state")
+            try expect(chmod(directory.path, 0o700) == 0, "Could not restore the fixture directory")
+            store.rediscover(force: true)
+            let restored = try currentUsageColumn(store, id: id)
+            try expect(restored.status == .ok && restored.fromCache && restored.windows == previous.windows
+                       && history(id, window) == [7, 12] && Fixture.usageCalls == 1,
+                       "The same login did not recover its cache after access returned")
+        }
+        let file = home.appendingPathComponent(codex ? "auth.json" : ".credentials.json")
+        try Foundation.FileManager.default.removeItem(at: file)
+        store.rediscover(force: true)
+        try expect(!store.columns.contains { $0.id == id } && UsageCache().load(id: id) == nil
+                   && history(id, window).isEmpty,
+                   "Confirmed file removal did not retire usage")
+    }
+
+    @MainActor
+    private static func openPanelDuringCodexRead() async throws {
+        Fixture.keychainExists = false
+        let id = "codex:panel-usage"
+        let home = ProfileDirectories.codexRoot.appendingPathComponent("panel-usage")
+        try login(home, account: "panel-usage", mode: "file")
+        let store = UsageStore(providers: [:], discovery: Discovery$Real())
+        store.rediscover(force: true)
+        try expect(store.account(for: id) != nil, "Missing initial Codex account")
+        guard let snapshot = try AuthSwap$Codex.authSnapshot(columnID: id, home: home) else {
+            throw Failure(description: "Missing initial Codex snapshot")
+        }
+        let owner = AuthSwap$Codex.loginOwner(columnID: id, home: home)
+        pause(home)
+        let reader = Task.detached { try AuthSwap$Codex.authData(columnID: id, home: home) }
+        defer { releaseRead() }
+        try await waitForRead()
+        let finished = DispatchSemaphore(value: 0)
+        let timeout = Task.detached {
+            let result = finished.wait(timeout: .now() + 2)
+            releaseRead()
+            return result == .success
+        }
+        store.refreshStale()
+        var deferredProofs = 0
+        do { _ = try AuthSwap$Codex.isCurrent(snapshot, columnID: id, home: home) }
+        catch AuthSwap$Codex.Failure.busy { deferredProofs += 1 }
+        do { _ = try AuthSwap$Codex.isCurrent(owner, columnID: id, home: home) }
+        catch AuthSwap$Codex.Failure.busy { deferredProofs += 1 }
+        finished.signal()
+        let returnedBeforeRelease = await timeout.value
+        try expect(returnedBeforeRelease, "The panel or publication proof waited for a Codex credential read")
+        try expect(deferredProofs == 2, "Contention was treated as a definitive result of the publication proof")
+        try expect(try currentUsageColumn(store, id: id).status == .unavailable && store.account(for: id) == nil,
+                   "A deferred Codex scan dropped the account or left it actionable")
+        _ = try await reader.value
+        store.rediscover(force: true)
+        try expect(store.account(for: id) != nil, "Discovery did not recover after the Codex read")
+    }
+
+    @MainActor
+    private static func hideUnavailableRelogin() async throws {
+        Fixture.keychainExists = false
+        Fixture.manualPollingTimer = true
+        let id = "codex:expired"
+        let home = ProfileDirectories.codexRoot.appendingPathComponent("expired")
+        try login(home, account: "expired", mode: "keyring")
+        let store = UsageStore(providers: [.codex: ExpiredUsage()], discovery: Discovery$Real())
+        store.start()
+        for _ in 0..<400 {
+            if case .reauth = try currentUsageColumn(store, id: id).status { break }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        try expect(try currentUsageColumn(store, id: id).status == .reauth("Sign in again"),
+                   "The initial poll did not display re-login")
+        Fixture.denyCodexMetadata = true
+        store.rediscover(force: true)
+        try expect(try currentUsageColumn(store, id: id).status == .unavailable && store.account(for: id) == nil,
+                   "Temporary unavailability left the old re-login action visible")
+    }
+
+    @MainActor
+    private static func preserveUsageBackoff() async throws {
+        Fixture.keychainExists = false
+        Fixture.manualPollingTimer = true
+        Fixture.usageStatus = 429
+        let id = "codex:backoff"
+        let home = ProfileDirectories.codexRoot.appendingPathComponent("backoff")
+        try login(home, account: "backoff", mode: "keyring")
+        let store = UsageStore(providers: [.codex: Provider$Codex()], discovery: Discovery$Real())
+        store.start()
+        for _ in 0..<400 {
+            if case .waiting = try currentUsageColumn(store, id: id).status { break }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        let waiting = try currentUsageColumn(store, id: id).status
+        guard case .waiting = waiting else { throw Failure(description: "The first poll did not trigger backoff") }
+        Fixture.denyCodexMetadata = true
+        store.rediscover(force: true)
+        try expect(try currentUsageColumn(store, id: id).status == .unavailable, "The profile did not become unavailable")
+        Fixture.denyCodexMetadata = false
+        store.refreshStale()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        try expect(try currentUsageColumn(store, id: id).status == waiting && Fixture.usageCalls == 1,
+                   "Reopening the recovered profile discarded its backoff deadline")
+    }
+
+    @MainActor
+    private static func preserveManagedClaudeUsage() async throws {
+        Fixture.manualPollingTimer = true
+        let manager = Foundation.FileManager.default
+        let root = ProfileDirectories.claudeRoot
+        let home = root.appendingPathComponent("work")
+        try manager.createDirectory(at: home, withIntermediateDirectories: true)
+        try manager.createDirectory(at: Fixture.storageDirectory, withIntermediateDirectories: true)
+        let service = AuthStorage$Claude.profileService(forConfigPath: home.path)
+        Fixture.claudeEntries = [service: Fixture.claudeLogin("managed", expired: false)]
+        let id = "claude:" + service
+        let store = UsageStore(providers: [.claude: Provider$Claude()], discovery: Discovery$Real())
+        store.start()
+        try await waitForUsage(store, id: id, value: 12)
+        let previous = try currentUsageColumn(store, id: id)
+        try expect(chmod(root.path, 0o111) == 0, "Could not restrict the managed Claude inventory")
+        defer { _ = chmod(root.path, 0o700) }
+        store.rediscover(force: true)
+        try expect(try currentUsageColumn(store, id: id).status == .unavailable && store.account(for: id) == nil,
+                   "A listed Keychain login adopted the primary route after inventory access failed")
+        try expect(UsageCache().load(id: id)?.updatedAt == previous.updatedAt && history(id, "five_hour") == [12],
+                   "Incomplete inventory retired the managed Keychain login's usage")
+        try expect(chmod(root.path, 0o700) == 0, "Could not restore the managed Claude inventory")
+        store.rediscover(force: true)
+        let restored = try currentUsageColumn(store, id: id)
+        try expect(restored.fromCache && restored.windows == previous.windows && history(id, "five_hour") == [12],
+                   "Managed Claude usage did not recover when the inventory returned")
     }
 
     @MainActor

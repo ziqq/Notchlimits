@@ -566,13 +566,23 @@ struct AuthStorage$Codex {
             default:
                 // Native auto mode can still use a readable file. Preserve
                 // the distinction from a confirmed absence of the Keychain item.
-                if let fallback = fileLoginSelection(), case .file(.some) = fallback {
+                if case .present(let fallback) = discoverFileLogin(), case .file(.some) = fallback {
                     return .fallbackWhileKeyringUnavailable(fallback)
                 }
                 return .unavailable
             }
         }
-        return fileLoginSelection().map(DiscoveryLogin.present) ?? .absent
+        return discoverFileLogin()
+    }
+
+    private func discoverFileLogin() -> DiscoveryLogin {
+        guard mode == .file || mode == .auto else { return .absent }
+        do {
+            guard let record = try loadFile() else {
+                return DirectoryIdentity.missingPath(file) != nil ? .absent : .unavailable
+            }
+            return .present(.file(AuthSwap$Codex.authIdentity(record.data)))
+        } catch { return .unavailable }
     }
 
     private func fileLoginSelection() -> LoginSelection? {
@@ -988,7 +998,13 @@ struct AuthStorage$Codex {
     }
 
     private static func mergeFile(_ path: String, into values: inout [String: String]) throws {
-        guard FileManager.default.fileExists(atPath: path) else { return }
+        if !FileManager.default.fileExists(atPath: path) {
+            // A missing symlink target is also absent; access errors cannot
+            // establish which credential store the CLI is configured to use.
+            var info = stat()
+            guard stat(path, &info) != 0, errno == ENOENT else { throw Failure.settings }
+            return
+        }
         guard let data = FileManager.default.contents(atPath: path), let text = String(data: data, encoding: .utf8) else {
             throw Failure.settings
         }
