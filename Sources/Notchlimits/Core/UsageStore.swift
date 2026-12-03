@@ -120,12 +120,16 @@ final class UsageStore: ObservableObject {
             }
             let previous = previousAccounts.first { $0.id == account.id }
             let route = usageOwners[account.id]
+            let routeChanged = runtime[account.id]?.codexUsageOwner != route
             let replaced = previous.map {
                 runtime[account.id] == nil || $0.source != account.source
                     || $0.claudeConfigOwner != account.claudeConfigOwner
                     || $0.claudePrimaryOwner != account.claudePrimaryOwner
                     || $0.codexHomeOwner != account.codexHomeOwner
                     || $0.codexHomeMissingPath != account.codexHomeMissingPath
+                    // A normal switch changes the active column. A recovery
+                    // relocation without that change replaces its usage source.
+                    || (routeChanged && $0.isActive == account.isActive)
             } ?? false
             if replaced {
                 // A queued result must not populate a newly discovered owner.
@@ -133,7 +137,6 @@ final class UsageStore: ObservableObject {
                 retireUsage(account.id)
             }
             if !replaced, var existing = columns.first(where: { $0.id == account.id }) {
-                let routeChanged = runtime[account.id]?.codexUsageOwner != route
                 if routeChanged, var state = runtime[account.id] {
                     // A switch can move the same login to another directory.
                     // Invalidate queued replies while keeping its saved epoch.
