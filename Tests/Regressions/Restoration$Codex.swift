@@ -1246,7 +1246,7 @@ enum Restoration$Codex {
             try expect(try AuthSwap$Codex.authData(columnID: profile.id, home: source) == replacement,
                        "Fixture selected an unexpected profile")
             let switcher = AppSwitcher$Codex()
-            switcher.beginSwitch(profile)
+            try switcher.beginSwitch(profile)
             if !conditions.contains("audit-stable-switch") { try Fixture.codexMode(source, "keyring") }
             if conditions.contains("file-cycle") {
                 try other.write(to: file, options: .atomic)
@@ -1342,7 +1342,7 @@ enum Restoration$Codex {
         try Fixture.codexMode(retained, "file")
         let chosen = try profile()
         let switcher = AppSwitcher$Codex()
-        switcher.beginSwitch(chosen)
+        try switcher.beginSwitch(chosen)
         _ = try switcher.prepare(chosen)
         try expect(try AuthSwap$Codex.authData(home: AuthSwap$Codex.baseHome) == original,
                    "The cycle published a different login")
@@ -2751,8 +2751,10 @@ enum Restoration$Codex {
                 try expect(Fixture.codexKeychain[key] == replacement, "A temporary denial at confirmation allowed removal to erase a different login")
             }
         } else {
-            switcher.beginSwitch(account)
-            let result = Result { try switcher.prepare(account) }
+            let result = Result {
+                try switcher.beginSwitch(account)
+                return try switcher.prepare(account)
+            }
             let current = try AuthSwap$Codex.authData(home: base)
             print("Stale switch success: \((try? result.get()) != nil); replacement published: \(current == replacement)")
             try expect(current == (unchanged ? replacement : oldNative),

@@ -48,7 +48,9 @@ enum Switching$Authentication {
     static func main() async {
         do {
             let scenario = CommandLine.arguments[1]
-            if scenario.hasPrefix("codex-") { try await codex(scenario) }
+            if scenario.hasPrefix("codex-preflight-") { try await codexRejectsBeforeStop(scenario) }
+            else if scenario.hasPrefix("codex-") { try await codex(scenario) }
+            else if scenario == "claude-removal-worker" { try await claudeRemovalUsesWorker() }
             else if scenario.hasPrefix("claude-readded-") { try await claudeReadded(scenario) }
             else { try await claude(scenario) }
         } catch {
@@ -69,6 +71,17 @@ enum Switching$Authentication {
         }
     }
 
+    private static func removeAccount(_ account: DiscoveredAccount,
+                                      login: AuthSwap$Codex.ActionLogin? = nil) async throws {
+        let result = await withCheckedContinuation { continuation in
+            AccountRemoval.remove(account, expectedLogin: login) { result in
+                continuation.resume(returning: (result, Thread.isMainThread))
+            }
+        }
+        try expect(result.1, "Manual removal did not report completion on the main thread")
+        try result.0.get()
+    }
+
     private static func claude(_ scenario: String) async throws {
         let account = Fixture.claudeAccount
         Fixture.keychain = Fixture.claudeLogin("selected", expired: false)
@@ -87,7 +100,15 @@ enum Switching$Authentication {
             CLISelection$Claude.isEnabled = false
             DesktopFixture.duringStop = { CLISelection$Claude.isEnabled = true }
         case "claude-missing-desktop": DesktopFixture.installed = false
+        case "claude-stage-worker": break
         default: throw Failure(description: "Unknown Claude scenario")
+        }
+        if ["claude-stage-worker", "claude-toggle-on"].contains(scenario) {
+            Fixture.beforeDirectoryCreate = { url in
+                if url.lastPathComponent.hasPrefix("notchlimits-zsh-") {
+                    try expect(!Thread.isMainThread, "Claude zsh startup probe ran on the main thread")
+                }
+            }
         }
 
         let switcher = AppSwitcher$Claude()
@@ -111,12 +132,67 @@ enum Switching$Authentication {
                        && !manager.fileExists(atPath: startup.path) && selected == previous,
                        "Missing Desktop modified shell configuration")
         default:
+            let publishes = ["claude-toggle-on", "claude-stage-worker"].contains(scenario)
             try expect(success && DesktopFixture.stops == 1 && DesktopFixture.opens == 1
-                       && selected == (scenario == "claude-toggle-on" ? "\n" : previous),
+                       && selected == (publishes ? "\n" : previous),
                        "The final CLI setting did not control publication")
         }
         try expect(Fixture.refreshCalls == 0 && Fixture.keychainWrites == 0,
                    "Desktop switch performed a renewal or wrote Claude credentials")
+    }
+
+    private static func claudeRemovalUsesWorker() async throws {
+        let directory = ProfileDirectories.claudeRoot.appendingPathComponent("remove", isDirectory: true)
+        let service = AuthStorage$Claude.profileService(forConfigPath: directory.path)
+        Fixture.claudeEntries = [service: Fixture.claudeLogin("selected", expired: false)]
+        try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+        guard let account = Discovery$Real().discover().first(where: { $0.id == "claude:" + service }) else {
+            throw Failure(description: "Could not discover the Claude profile to remove")
+        }
+        let desktop = DesktopApp.supportDirectory.appendingPathComponent("claude-app/" + AppSwitcher$Claude.key(for: account.id))
+        let cache = desktop.appendingPathComponent("Cache/data")
+        try manager.createDirectory(at: cache.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("fixture".utf8).write(to: cache)
+        Fixture.beforeDirectoryRemoval = { url in
+            if url.path == desktop.path {
+                try expect(!Thread.isMainThread, "Recursive Desktop profile cleanup ran on the main thread")
+            }
+        }
+        try await removeAccount(account)
+        try expect(!manager.fileExists(atPath: desktop.path) && AppSwitchState.inProgress.isEmpty,
+                   "Claude removal did not finish its Desktop profile cleanup")
+    }
+
+    private static func codexRejectsBeforeStop(_ scenario: String) async throws {
+        let home = AuthSwap$Codex.baseHome
+        let unavailable = scenario.hasSuffix("unavailable")
+        let mode = unavailable ? "keyring" : "file"
+        try Fixture.codexLogin(home, account: "selected", mode: mode)
+        guard let account = Discovery$Real().discover().first(where: { $0.id == AuthSwap$Codex.defaultColumnID }) else {
+            throw Failure(description: "Could not discover the primary Codex login")
+        }
+        let switcher = AppSwitcher$Codex()
+        Fixture.denyCodexRead = unavailable
+        Fixture.denyCodexMetadata = unavailable
+        let proof = AuthSwap$Codex.actionLogin(for: account)
+        switcher.captureSelection(account)
+        Fixture.denyCodexRead = false
+        Fixture.denyCodexMetadata = false
+        if unavailable {
+            guard case .unavailable? = proof else { throw Failure(description: "Fixture did not capture an unavailable login") }
+        } else {
+            guard case .readable? = proof else { throw Failure(description: "Fixture did not pin the original login") }
+            try Fixture.codexLogin(home, account: "replacement", mode: mode)
+        }
+        let preserved = try AuthSwap$Codex.authData(home: home)
+        let switched = await switchAccount(switcher, to: account)
+        do {
+            try await removeAccount(account, login: proof)
+            throw Failure(description: "Manual removal accepted the unavailable or stale login")
+        } catch AuthSwap$Codex.Failure.busy {}
+        try expect(!switched && DesktopFixture.running && DesktopFixture.stops == 0 && DesktopFixture.opens == 0
+                   && AppSwitchState.inProgress.isEmpty && (try AuthSwap$Codex.authData(home: home)) == preserved,
+                   "Preflight stopped the outgoing Desktop or changed its verified login")
     }
 
     private static func claudeReadded(_ scenario: String) async throws {

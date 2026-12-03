@@ -65,21 +65,17 @@ enum AccountSetup {
         if name.isEmpty {
             // Пока в ~/.codex подменён вход профиля (открыт в приложении),
             // основной живёт в запасе — туда и входим, чужой вход не трогаем.
-            guard let home = try? AuthSwap$Codex.loginHome(columnID: AuthSwap$Codex.defaultColumnID,
-                                                          home: AuthSwap$Codex.baseHome) else {
-                showAlert(title: L.t("setup.failed.title"), message: L.t("appswitch.error.inProgress"))
-                return
+            prepareCodexLoginHome(columnID: AuthSwap$Codex.defaultColumnID, home: AuthSwap$Codex.baseHome) { home, _ in
+                let script = """
+                #!/bin/zsh
+                # Notchlimits: Codex main account.
+                export CODEX_HOME="\(home.path)"
+                echo "\(L.t("setup.script.profile", target.mainLabel))"
+                echo "\(L.t("setup.script.hint"))"
+                "\(binary.path)" login
+                """
+                launch(script: script, in: target.mainScriptDirectory, completion: completion)
             }
-            try? FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-            let script = """
-            #!/bin/zsh
-            # Notchlimits: Codex main account.
-            export CODEX_HOME="\(home.path)"
-            echo "\(L.t("setup.script.profile", target.mainLabel))"
-            echo "\(L.t("setup.script.hint"))"
-            "\(binary.path)" login
-            """
-            launch(script: script, in: target.mainScriptDirectory, completion: completion)
             return
         }
 
@@ -127,16 +123,11 @@ enum AccountSetup {
             }
             // Входим туда, где вход колонки лежит прямо сейчас: для основного
             // аккаунта это может быть запас, пока в ~/.codex чужой.
-            guard let live = try? AuthSwap$Codex.loginHome(columnID: account.id, home: home) else {
-                showAlert(title: L.t("setup.failed.title"), message: L.t("appswitch.error.inProgress"))
-                return
+            prepareCodexLoginHome(columnID: account.id, home: home, expectedAccount: account) { live, usesMainScript in
+                let directory = usesMainScript ? Target.codex.mainScriptDirectory : live
+                let script = codexReloginScript(binary: binary, profileName: account.profileName, home: live)
+                launch(script: script, in: directory, completion: completion)
             }
-            try? FileManager.default.createDirectory(at: live, withIntermediateDirectories: true)
-            let directory = AuthSwap$Codex.isBaseHome(live) || live == AuthSwap$Codex.stashHome
-                ? Target.codex.mainScriptDirectory
-                : live
-            let script = codexReloginScript(binary: binary, profileName: account.profileName, home: live)
-            launch(script: script, in: directory, completion: completion)
 
         case .kimiHome(let home):
             cliRelogin(binary: BinaryLocator.kimi(), command: "kimi", variable: "KIMI_CODE_HOME",
@@ -146,6 +137,25 @@ enum AccountSetup {
                        path: auth, completion: completion)
         case .mock:
             return
+        }
+    }
+
+    private static func prepareCodexLoginHome(columnID: String, home: URL, expectedAccount: DiscoveredAccount? = nil,
+                                              completion: @escaping (URL, Bool) -> Void) {
+        guard AppSwitchState.inProgress.insert(.codex).inserted else {
+            showAlert(title: L.t("setup.failed.title"), message: L.t("appswitch.error.inProgress"))
+            return
+        }
+        DesktopApp.performAccountOperation({
+            let live = try AuthSwap$Codex.loginHome(columnID: columnID, home: home, expectedAccount: expectedAccount)
+            try? FileManager.default.createDirectory(at: live, withIntermediateDirectories: true)
+            return (live, AuthSwap$Codex.isBaseHome(live) || live == AuthSwap$Codex.stashHome)
+        }) { result in
+            defer { AppSwitchState.inProgress.remove(.codex) }
+            switch result {
+            case .success(let (live, usesMainScript)): completion(live, usesMainScript)
+            case .failure: showAlert(title: L.t("setup.failed.title"), message: L.t("appswitch.error.inProgress"))
+            }
         }
     }
 

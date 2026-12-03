@@ -51,22 +51,18 @@ extension AppAccountSwitcher {
             return
         }
         AppSwitchState.inProgress.insert(account.provider)
+        let finish: (Result<Void, Error>) -> Void = { result in
+            defer { AppSwitchState.inProgress.remove(account.provider) }
+            if case .failure = result { cancel() }
+            completion(result)
+        }
         DesktopApp.restart(bundleID: bundleID, appName: appName,
                            beforeStop: { try beginSwitch(account) },
                            prepare: { try prepare(account) }) { result in
-            defer { AppSwitchState.inProgress.remove(account.provider) }
             switch result {
             case .success:
-                do {
-                    try commit(account)
-                    completion(result)
-                } catch {
-                    cancel()
-                    completion(.failure(error))
-                }
-            case .failure:
-                cancel()
-                completion(result)
+                DesktopApp.performAccountOperation({ try commit(account) }, completion: finish)
+            case .failure: finish(result)
             }
         }
     }
@@ -407,39 +403,45 @@ final class AppSwitcher$Claude: AppAccountSwitcher {
     }
 
     func beginSwitch(_ account: DiscoveredAccount) throws {
-        let current = try Self.switchKey(for: account.id)
-        if selectedKey == nil { selectedKey = current }
-        guard selectedKey == current else { throw RetiredAccount() }
-        guard case .claudeKeychain(let service, _) = account.source else { return }
-        // Cover the outgoing Desktop's shutdown and a setting change during launch.
-        cliRevisionIsCurrent = AuthStorage$Claude.captureSelectionRevision(for: service)
-        if CLISelection$Claude.isEnabled { cliChange = try CLISelection$Claude.stage(account) }
+        try AccountRemoval.withClaudeRetirement {
+            let current = try Self.switchKey(for: account.id)
+            if selectedKey == nil { selectedKey = current }
+            guard selectedKey == current else { throw RetiredAccount() }
+            guard case .claudeKeychain(let service, _) = account.source else { return }
+            // Cover the outgoing Desktop's shutdown and a setting change during launch.
+            cliRevisionIsCurrent = AuthStorage$Claude.captureSelectionRevision(for: service)
+            if CLISelection$Claude.isEnabled { cliChange = try CLISelection$Claude.stage(account) }
+        }
     }
 
     func prepare(_ account: DiscoveredAccount) throws -> NSWorkspace.OpenConfiguration {
-        guard let key = selectedKey, key == (try Self.switchKey(for: account.id)) else {
-            throw RetiredAccount()
+        try AccountRemoval.withClaudeRetirement {
+            guard let key = selectedKey, key == (try Self.switchKey(for: account.id)) else {
+                throw RetiredAccount()
+            }
+            let dir = Self.root.appendingPathComponent(key, isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let config = NSWorkspace.OpenConfiguration()
+            config.arguments = ["--user-data-dir=\(dir.path)"]
+            return config
         }
-        let dir = Self.root.appendingPathComponent(key, isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let config = NSWorkspace.OpenConfiguration()
-        config.arguments = ["--user-data-dir=\(dir.path)"]
-        return config
     }
 
     func commit(_ account: DiscoveredAccount) throws {
-        // Desktop has opened: keep its marker truthful even if an external
-        // filesystem change prevents publishing the prepared CLI selection.
-        guard let launchedKey = selectedKey else { throw RetiredAccount() }
-        defer { UserDefaults.standard.set(launchedKey, forKey: Self.currentKey) }
-        if CLISelection$Claude.isEnabled {
-            guard launchedKey == (try Self.switchKey(for: account.id)) else {
-                throw RetiredAccount()
+        try AccountRemoval.withClaudeRetirement {
+            // Desktop has opened: keep its marker truthful even if an external
+            // filesystem change prevents publishing the prepared CLI selection.
+            guard let launchedKey = selectedKey else { throw RetiredAccount() }
+            defer { UserDefaults.standard.set(launchedKey, forKey: Self.currentKey) }
+            if CLISelection$Claude.isEnabled {
+                guard launchedKey == (try Self.switchKey(for: account.id)) else {
+                    throw RetiredAccount()
+                }
+                let change = try cliChange ?? CLISelection$Claude.stage(account)
+                try change.commit(revisionIsCurrent: cliRevisionIsCurrent)
             }
-            let change = try cliChange ?? CLISelection$Claude.stage(account)
-            try change.commit(revisionIsCurrent: cliRevisionIsCurrent)
+            cancel()
         }
-        cancel()
     }
 
     func cancel() {
@@ -468,11 +470,9 @@ final class AppSwitcher$Codex: AppAccountSwitcher {
         selectedLogin = AuthSwap$Codex.actionLogin(for: account)
     }
 
-    func beginSwitch(_ account: DiscoveredAccount) {
+    func beginSwitch(_ account: DiscoveredAccount) throws {
         if selectedLogin == nil { captureSelection(account) }
-        guard account.id == AuthSwap$Codex.defaultColumnID,
-              case .codexHome(let home) = account.source else { return }
-        primaryUsageOwner = AuthSwap$Codex.usageOwner(columnID: account.id, home: home)
+        primaryUsageOwner = try AuthSwap$Codex.preflightAction(for: account, login: selectedLogin)
     }
 
     func prepare(_ account: DiscoveredAccount) throws -> NSWorkspace.OpenConfiguration {

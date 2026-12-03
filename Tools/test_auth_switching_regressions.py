@@ -60,6 +60,12 @@ class AuthenticationSwitchingRegressions(unittest.TestCase):
     def test_claude_toggle_on_during_stop(self):
         self.check_scenario("claude-toggle-on")
 
+    def test_claude_prepares_zsh_startup_off_main(self):
+        self.check_scenario("claude-stage-worker")
+
+    def test_claude_removes_desktop_profile_off_main(self):
+        self.check_scenario("claude-removal-worker")
+
     def test_claude_missing_desktop_preserves_shell(self):
         self.check_scenario("claude-missing-desktop")
 
@@ -74,6 +80,12 @@ class AuthenticationSwitchingRegressions(unittest.TestCase):
 
     def test_codex_refuses_owner_replaced_during_stop(self):
         self.check_scenario("codex-replaced-owner")
+
+    def test_codex_refuses_unavailable_login_before_stop(self):
+        self.check_scenario("codex-preflight-unavailable")
+
+    def test_codex_refuses_stale_login_before_stop(self):
+        self.check_scenario("codex-preflight-stale")
 
     def test_codex_refuses_primary_backup_replaced_during_stop(self):
         self.check_scenario("codex-replaced-backup")

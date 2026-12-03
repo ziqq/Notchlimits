@@ -52,6 +52,15 @@ enum DesktopApp {
         !NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty
     }
 
+    /// Credential I/O and shell startup probes can outlast an AppKit event.
+    static func performAccountOperation<T>(_ operation: @escaping () throws -> T,
+                                           completion: @escaping (Result<T, Error>) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = Result(catching: operation)
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
     /// Credential removal needs the same exit barrier as switching, without a launch.
     static func stop(bundleID: String, appName: String,
                      completion: @escaping (Result<Void, Error>) -> Void) {
@@ -65,28 +74,28 @@ enum DesktopApp {
     /// оно может ещё писать свои файлы (у Codex — тот самый auth.json).
     static func restart(bundleID: String,
                         appName: String,
-                        beforeStop: () throws -> Void,
+                        beforeStop: @escaping () throws -> Void,
                         prepare: @escaping () throws -> NSWorkspace.OpenConfiguration,
                         completion: @escaping (Result<Void, Error>) -> Void) {
         guard let appURL = url(bundleID: bundleID) else {
             completion(.failure(Failure.notInstalled(appName)))
             return
         }
-        do { try beforeStop() } catch {
-            completion(.failure(error))
-            return
-        }
-        stop(bundleID: bundleID, appName: appName) { result in
-            if case .failure = result { completion(result); return }
-            let config: NSWorkspace.OpenConfiguration
-            do { config = try prepare() } catch {
-                completion(.failure(error))
-                return
-            }
-            config.activates = true
-            NSWorkspace.shared.openApplication(at: appURL, configuration: config) { _, error in
-                DispatchQueue.main.async {
-                    completion(error.map { .failure($0) } ?? .success(()))
+        performAccountOperation(beforeStop) { admission in
+            if case .failure = admission { completion(admission); return }
+            stop(bundleID: bundleID, appName: appName) { exit in
+                if case .failure = exit { completion(exit); return }
+                performAccountOperation(prepare) { prepared in
+                    switch prepared {
+                    case .failure(let error): completion(.failure(error))
+                    case .success(let config):
+                        config.activates = true
+                        NSWorkspace.shared.openApplication(at: appURL, configuration: config) { _, error in
+                            DispatchQueue.main.async {
+                                completion(error.map { .failure($0) } ?? .success(()))
+                            }
+                        }
+                    }
                 }
             }
         }

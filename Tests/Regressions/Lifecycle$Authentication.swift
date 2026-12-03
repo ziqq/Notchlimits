@@ -37,6 +37,7 @@ enum Lifecycle$Authentication {
             case "usage-unavailable-reauth": try await hideUnavailableRelogin()
             case "usage-unavailable-backoff": try await preserveUsageBackoff()
             case "usage-claude-inventory-outage": try await preserveManagedClaudeUsage()
+            case "usage-cli-file-outage": try preserveCLIUsage()
             default: throw Failure(description: "Unknown authentication lifecycle scenario")
             }
         } catch { print("FAIL: \(error)"); exit(1) }
@@ -594,6 +595,71 @@ enum Lifecycle$Authentication {
     }
 
     @MainActor
+    private static func preserveCLIUsage() throws {
+        Fixture.keychainExists = false
+        let manager = Foundation.FileManager.default
+        let home = ProfileDirectories.home
+        let kimi = home.appendingPathComponent(".kimi-code-profiles")
+        let grok = home.appendingPathComponent(".grok-profiles")
+        let kimiCredentials = kimi.appendingPathComponent("work/credentials")
+        let grokProfile = grok.appendingPathComponent("work")
+        let files = [kimiCredentials.appendingPathComponent("kimi-code.json"), grokProfile.appendingPathComponent("auth.json")]
+        for file in files {
+            try manager.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("{}".utf8).write(to: file)
+        }
+
+        let store = UsageStore(providers: [:], discovery: Discovery$Real())
+        store.rediscover(force: true)
+        let profiles = store.discoveredAccounts.filter { $0.profileName == "work" && ($0.provider == .kimi || $0.provider == .grok) }
+        try expect(Set(profiles.map(\.provider)) == [.kimi, .grok], "Missing synthetic CLI profiles")
+        let window = LimitWindow(key: "outage", title: "Usage", utilization: 85, resetsAt: nil)
+        let now = Date()
+        for profile in profiles {
+            var column = AccountColumn(id: profile.id, provider: profile.provider, profileName: profile.profileName)
+            column.windows = [window]
+            column.updatedAt = now
+            UsageCache().save(column)
+            _ = UsageHistory().record(columnID: profile.id, window: window, now: now)
+            ThresholdNotifier().evaluate(column: column)
+        }
+        let thresholds = UserDefaults.standard.dictionary(forKey: "notifiedThresholds") as? [String: String]
+        store.rediscover(force: true)
+        let outages: [(URL, mode_t, Provider)] = [
+            (kimi, 0o111, .kimi), (grok, 0o111, .grok), (kimiCredentials, 0o111, .kimi), (grokProfile, 0, .grok),
+        ]
+        for (directory, permissions, affected) in outages {
+            try expect(chmod(directory.path, permissions) == 0, "Could not restrict CLI fixture access")
+            defer { _ = chmod(directory.path, 0o700) }
+            store.rediscover(force: true)
+            for profile in profiles {
+                let column = try currentUsageColumn(store, id: profile.id)
+                let inaccessible = profile.provider == affected
+                try expect((column.status == .unavailable) == inaccessible && column.hasData != inaccessible,
+                           "An incomplete CLI scan lost the profile or affected another provider")
+                try expect(UsageCache().load(id: profile.id)?.windows == [window] && history(profile.id, window.key) == [85],
+                           "An incomplete CLI scan retired the saved usage")
+            }
+            try expect(UserDefaults.standard.dictionary(forKey: "notifiedThresholds") as? [String: String] == thresholds,
+                       "An incomplete CLI scan reset notification thresholds")
+            try expect(chmod(directory.path, 0o700) == 0, "Could not restore CLI fixture access")
+            store.rediscover(force: true)
+            for profile in profiles {
+                let restored = try currentUsageColumn(store, id: profile.id)
+                try expect(restored.status == .ok && restored.windows == [window], "Restored CLI profile did not recover usage")
+            }
+        }
+
+        for file in files { try manager.removeItem(at: file) }
+        store.rediscover(force: true)
+        for profile in profiles {
+            try expect(!store.columns.contains { $0.id == profile.id } && UsageCache().load(id: profile.id) == nil
+                       && history(profile.id, window.key).isEmpty,
+                       "Confirmed absence did not retire the CLI profile's usage")
+        }
+    }
+
+    @MainActor
     private static func incompleteRecoveryDiscovery() throws {
         Fixture.keychainExists = false
         let stage = Fixture.root.appendingPathComponent(".duplicate-usage-stage")
@@ -773,6 +839,9 @@ enum Lifecycle$Authentication {
         let hidden = try currentUsageColumn(store, id: id)
         try expect(!hidden.hasData && hidden.subtitle == nil && hidden.updatedAt == nil && !hidden.fromCache,
                    "Warm usage exposed the previous owner without a current proof")
+        if busy || (denied && phase != "poll-denied") {
+            try expect(hidden.status == .unavailable, "A temporarily unverified column showed an outdated usage status")
+        }
         if phase != "poll-denied" {
             try expect(Fixture.usageCalls == expectedRequests && Fixture.refreshCalls == 0,
                        "Rediscovery hid stale data only after calling a provider endpoint")

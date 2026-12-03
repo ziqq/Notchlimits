@@ -4,6 +4,21 @@ import Darwin
 
 /// Remove credentials and managed profile directories; preserve the main CLI config.
 enum AccountRemoval {
+    private static let claudeRetirementLock = NSLock()
+
+    /// Discovery must not replay a receipt during a manual account operation.
+    static func recoverInterruptedClaudeRemovals() {
+        guard claudeRetirementLock.try() else { return }
+        defer { claudeRetirementLock.unlock() }
+        CLISelection$Claude.recoverInterruptedRetirement()
+        AppSwitcher$Claude.recoverInterruptedRemovals()
+    }
+
+    static func withClaudeRetirement<T>(_ operation: () throws -> T) rethrows -> T {
+        claudeRetirementLock.lock()
+        defer { claudeRetirementLock.unlock() }
+        return try operation()
+    }
 
     struct ClaudeRemoval {
         let service: String
@@ -82,42 +97,77 @@ enum AccountRemoval {
         }
     }
 
-    /// Serialize Codex removal with Desktop switching, including its exit barrier.
+    /// Serialize removal with Desktop switching. Keep the exit barrier on the
+    /// main actor and credential and directory work off it.
     @MainActor
     static func remove(_ account: DiscoveredAccount, requireIncomplete: Bool = false,
                        claudeRemoval: ((ClaudeRemoval) -> Void)? = nil,
                        expectedLogin: AuthSwap$Codex.ActionLogin? = nil,
                        expectedClaudeLogin: ClaudeActionLogin? = nil,
                        completion: @escaping (Result<Void, Error>) -> Void) {
-        guard account.provider == .codex else {
-            completion(Result {
-                try remove(account, requireIncomplete: requireIncomplete, claudeRemoval: claudeRemoval,
-                           expectedClaudeLogin: expectedClaudeLogin)
-            })
-            return
-        }
-        guard !AppSwitchState.inProgress.contains(.codex) else {
+        let provider = account.provider
+        guard AppSwitchState.inProgress.insert(provider).inserted else {
             completion(.failure(Failure.busy))
             return
         }
-        let selectedLogin = expectedLogin ?? AuthSwap$Codex.actionLogin(for: account)
-        AppSwitchState.inProgress.insert(.codex)
         let finish: (Result<Void, Error>) -> Void = { result in
-            defer { AppSwitchState.inProgress.remove(.codex) }
-            completion(result.flatMap { Result {
-                try remove(account, requireIncomplete: requireIncomplete, expectedLogin: selectedLogin)
-            } })
+            defer { AppSwitchState.inProgress.remove(provider) }
+            completion(result)
         }
-        if touchesCodexDesktop(account) {
-            let app = AppSwitcher$Codex()
-            DesktopApp.stop(bundleID: app.bundleID, appName: app.appName, completion: finish)
-        } else {
-            finish(.success(()))
+        guard provider == .codex else {
+            DesktopApp.performAccountOperation({
+                try withClaudeRetirement {
+                    var removal: ClaudeRemoval?
+                    try remove(account, requireIncomplete: requireIncomplete, claudeRemoval: { removal = $0 },
+                               expectedClaudeLogin: expectedClaudeLogin)
+                    return removal
+                }
+            }) { result in
+                if case .success(let removal?) = result { claudeRemoval?(removal) }
+                finish(result.map { _ in () })
+            }
+            return
+        }
+        DesktopApp.performAccountOperation({
+            let selectedLogin = expectedLogin ?? AuthSwap$Codex.actionLogin(for: account)
+            _ = try AuthSwap$Codex.preflightAction(for: account, login: selectedLogin)
+            return (selectedLogin, touchesCodexDesktop(account))
+        }) { admission in
+            switch admission {
+            case .failure(let error): finish(.failure(error))
+            case .success(let (selectedLogin, stopDesktop)):
+                let removeAfterExit: (Result<Void, Error>) -> Void = { exit in
+                    if case .failure = exit { finish(exit); return }
+                    DesktopApp.performAccountOperation({
+                        try remove(account, requireIncomplete: requireIncomplete, expectedLogin: selectedLogin)
+                    }, completion: finish)
+                }
+                if stopDesktop {
+                    let app = AppSwitcher$Codex()
+                    DesktopApp.stop(bundleID: app.bundleID, appName: app.appName, completion: removeAfterExit)
+                } else {
+                    removeAfterExit(.success(()))
+                }
+            }
         }
     }
 
     private static func touchesCodexDesktop(_ account: DiscoveredAccount) -> Bool {
         [AuthSwap$Codex.defaultColumnID, AuthSwap$Codex.activeColumnID].contains(account.id)
+    }
+
+    @MainActor
+    static func removeIncompleteClaudeProfile(at directory: URL, completion: @escaping (Result<Void, Error>) -> Void) {
+        guard AppSwitchState.inProgress.insert(.claude).inserted else {
+            completion(.failure(Failure.busy))
+            return
+        }
+        DesktopApp.performAccountOperation({
+            try withClaudeRetirement { try removeIncompleteClaudeProfile(at: directory) }
+        }) { result in
+            defer { AppSwitchState.inProgress.remove(.claude) }
+            completion(result)
+        }
     }
 
     /// A stale unfinished-profile menu must not delete a newly completed login.

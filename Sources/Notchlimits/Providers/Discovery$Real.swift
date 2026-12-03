@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// Поиск живых аккаунтов: записи Claude Code в Keychain + папки CODEX_HOME.
 /// Вызывается на каждом цикле обновления, поэтому новый профиль появляется
@@ -10,8 +11,7 @@ struct Discovery$Real: AccountDiscovery {
     }
 
     func discover(knownAccounts: [DiscoveredAccount]) -> AccountDiscoveryResult {
-        CLISelection$Claude.recoverInterruptedRetirement()
-        AppSwitcher$Claude.recoverInterruptedRemovals()
+        AccountRemoval.recoverInterruptedClaudeRemovals()
         let claudeItems = AuthStorage$Claude.discoveredItems()
         let claude = claudeAccounts(claudeItems.items)
         var unavailable = Set(claude.filter { $0.claudePrimaryOwner == .unavailable }.map(\.id))
@@ -41,7 +41,9 @@ struct Discovery$Real: AccountDiscovery {
             discoverCodex(knownAccounts: knownCodex, unavailable: &unavailable)
         }
         if codex == nil { unavailable.formUnion(knownCodex.map(\.id)) }
-        return AccountDiscoveryResult(accounts: claude + (codex ?? []) + kimiAccounts() + grokAccounts(),
+        let kimi = kimiAccounts(knownAccounts: knownAccounts, unavailable: &unavailable)
+        let grok = grokAccounts(knownAccounts: knownAccounts, unavailable: &unavailable)
+        return AccountDiscoveryResult(accounts: claude + (codex ?? []) + kimi + grok,
                                       unavailable: unavailable)
     }
 
@@ -70,53 +72,119 @@ struct Discovery$Real: AccountDiscovery {
         return codex
     }
 
-    private func kimiAccounts() -> [DiscoveredAccount] {
+    private func kimiAccounts(knownAccounts: [DiscoveredAccount], unavailable: inout Set<String>) -> [DiscoveredAccount] {
         let home = ProfileDirectories.home
         let primary = environmentPath("KIMI_CODE_HOME") ?? home.appendingPathComponent(".kimi-code")
-        let profiles = profileDirectories(home.appendingPathComponent(".kimi-code-profiles"))
-        return cliAccounts(provider: .kimi, primary: primary, profiles: profiles,
-                           source: AccountSource.kimiHome) { directory in
+        return cliAccounts(provider: .kimi, primary: primary, root: home.appendingPathComponent(".kimi-code-profiles"),
+                           knownAccounts: knownAccounts, unavailable: &unavailable,
+                           profilePath: { $0 }, source: AccountSource.kimiHome) { directory in
             let credentials = directory.appendingPathComponent("credentials")
-            let entries = try? FileManager.default.contentsOfDirectory(atPath: credentials.path)
-            return entries?.contains { $0 == "kimi-code.json" || ($0.hasPrefix("kimi-code-") && $0.hasSuffix(".json")) } ?? false
+            return presence(of: credentials) {
+                try FileManager.default.contentsOfDirectory(atPath: credentials.path).contains {
+                    $0 == "kimi-code.json" || ($0.hasPrefix("kimi-code-") && $0.hasSuffix(".json"))
+                }
+            }
         }
     }
 
-    private func grokAccounts() -> [DiscoveredAccount] {
+    private func grokAccounts(knownAccounts: [DiscoveredAccount], unavailable: inout Set<String>) -> [DiscoveredAccount] {
         let home = ProfileDirectories.home
         let grokHome = environmentPath("GROK_HOME") ?? home.appendingPathComponent(".grok")
         let primary = environmentPath("GROK_AUTH_PATH") ?? grokHome.appendingPathComponent("auth.json")
-        let profiles = profileDirectories(home.appendingPathComponent(".grok-profiles"))
-            .map { ($0.name, $0.url.appendingPathComponent("auth.json")) }
-        return cliAccounts(provider: .grok, primary: primary, profiles: profiles,
-                           source: AccountSource.grokAuth) { auth in
-            (try? auth.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+        return cliAccounts(provider: .grok, primary: primary, root: home.appendingPathComponent(".grok-profiles"),
+                           knownAccounts: knownAccounts, unavailable: &unavailable,
+                           profilePath: { $0.appendingPathComponent("auth.json") }, source: AccountSource.grokAuth) { auth in
+            presence(of: auth) { try auth.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile }
         }
     }
 
-    private func cliAccounts(provider: Provider, primary: URL, profiles: [(name: String, url: URL)],
-                             source: (URL) -> AccountSource, exists: (URL) -> Bool) -> [DiscoveredAccount] {
+    private func cliAccounts(provider: Provider, primary: URL, root: URL,
+                             knownAccounts: [DiscoveredAccount], unavailable: inout Set<String>,
+                             profilePath: (URL) -> URL, source: (URL) -> AccountSource,
+                             exists: (URL) -> Bool?) -> [DiscoveredAccount] {
+        var accounts: [DiscoveredAccount] = []
         var seen: Set<URL> = []
-        return ([(ProfileDirectories.primaryName, primary)] + profiles).compactMap { name, url in
-            let path = url.standardizedFileURL
-            guard exists(path), seen.insert(path.resolvingSymlinksInPath()).inserted else { return nil }
-            return DiscoveredAccount(id: "\(provider.rawValue):\(path.path)", provider: provider,
-                                     profileName: name, source: source(path))
+        var unresolved: Set<String> = []
+        let knownPaths: [(account: DiscoveredAccount, path: URL)] = knownAccounts.compactMap { account in
+            guard account.provider == provider else { return nil }
+            switch account.source {
+            case .kimiHome(let path), .grokAuth(let path): return (account, path)
+            default: return nil
+            }
         }
+
+        func id(for path: URL) -> String { "\(provider.rawValue):\(path.standardizedFileURL.path)" }
+
+        func deferDiscovery(name: String, path: URL) {
+            let comparable = comparisonPath(path)
+            for entry in knownPaths where entry.account.profileName == name && comparisonPath(entry.path) == comparable {
+                unresolved.insert(entry.account.id)
+            }
+        }
+
+        func add(name: String, url: URL) {
+            let path = url.standardizedFileURL
+            guard let present = exists(path) else {
+                deferDiscovery(name: name, path: path)
+                return
+            }
+            guard present, seen.insert(path.resolvingSymlinksInPath()).inserted else { return }
+            accounts.append(DiscoveredAccount(id: id(for: path), provider: provider, profileName: name, source: source(path)))
+        }
+
+        add(name: ProfileDirectories.primaryName, url: primary)
+        if let entries = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey],
+                                                                        options: .skipsHiddenFiles) {
+            for entry in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                let path = profilePath(entry)
+                guard let directory = presence(of: entry, { try entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory }) else {
+                    if comparisonPath(path) != comparisonPath(primary) { deferDiscovery(name: entry.lastPathComponent, path: path) }
+                    continue
+                }
+                if directory { add(name: entry.lastPathComponent, url: path) }
+            }
+        } else if DirectoryIdentity.missingPath(root) == nil {
+            // An unreadable root cannot establish which managed profiles disappeared.
+            let primaryPath = comparisonPath(primary)
+            for entry in knownPaths {
+                let path = comparisonPath(entry.path)
+                if path != primaryPath && path == comparisonPath(profilePath(root.appendingPathComponent(entry.account.profileName))) {
+                    unresolved.insert(entry.account.id)
+                }
+            }
+        }
+        unavailable.formUnion(unresolved.subtracting(accounts.map(\.id)))
+        return accounts
+    }
+
+    /// nil means the filesystem could not confirm either presence or absence.
+    private func presence(of path: URL, _ check: () throws -> Bool?) -> Bool? {
+        if let present = try? check() { return present }
+        return DirectoryIdentity.missingPath(path) != nil ? false : nil
+    }
+
+    /// Resolve accessible ancestors when an unreadable child changes Foundation's path spelling.
+    private func comparisonPath(_ url: URL) -> String {
+        var ancestor = url
+        var suffix: [String] = []
+        while !ancestor.path.isEmpty {
+            if let resolved = ancestor.path.withCString({ realpath($0, nil) }) {
+                defer { free(resolved) }
+                return suffix.reversed().reduce(URL(fileURLWithPath: String(cString: resolved))) {
+                    $0.appendingPathComponent($1)
+                }.path
+            }
+            let parent = ancestor.deletingLastPathComponent()
+            guard parent.path != ancestor.path else { break }
+            suffix.append(ancestor.lastPathComponent)
+            ancestor = parent
+        }
+        return url.path
     }
 
     private func environmentPath(_ key: String) -> URL? {
         guard let path = ProcessInfo.processInfo.environment[key], path.hasPrefix("/") else { return nil }
         return URL(fileURLWithPath: path)
-    }
-
-    private func profileDirectories(_ root: URL) -> [(name: String, url: URL)] {
-        let entries = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey],
-                                                                    options: .skipsHiddenFiles)
-        return (entries ?? [])
-            .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
-            .sorted { $0.lastPathComponent < $1.lastPathComponent }
-            .map { ($0.lastPathComponent, $0) }
     }
 
     private func claudeAccounts(_ items: [(service: String, modified: Date?)]) -> [DiscoveredAccount] {

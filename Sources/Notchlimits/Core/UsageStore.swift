@@ -23,6 +23,7 @@ final class UsageStore: ObservableObject {
     private var runtime: [String: Runtime] = [:]
     private var accounts: [DiscoveredAccount] = []
     private var unavailableAccounts: Set<String> = []
+    private var removalsInFlight: Set<String> = []
     private var tick: Timer?
     private var lastDiscovery: Date?
     private let cache = UsageCache()
@@ -40,8 +41,8 @@ final class UsageStore: ObservableObject {
     }
 
     private struct Runtime {
-        let generation = UUID()
-        let codexUsageOwner: AuthSwap$Codex.UsageOwner?
+        var generation = UUID()
+        var codexUsageOwner: AuthSwap$Codex.UsageOwner?
         var nextDue: Date
         var backoffStep: Int = 0
         var inFlight: Bool = false
@@ -71,12 +72,13 @@ final class UsageStore: ObservableObject {
     /// Retry an incomplete scan on the polling tick, otherwise wait 30 seconds.
     func rediscover(force: Bool = false) {
         let now = Date()
-        let interval: TimeInterval = unavailableAccounts.isEmpty ? 30 : 5
+        let needsRetry = !unavailableAccounts.isEmpty || columns.contains { $0.status == .unavailable }
+        let interval: TimeInterval = needsRetry ? 5 : 30
         if !force, let last = lastDiscovery, now.timeIntervalSince(last) < interval { return }
         lastDiscovery = now
 
         let snapshot = discovery.discover(knownAccounts: accounts)
-        var unresolved = snapshot.unavailable
+        var unresolved = snapshot.unavailable.union(removalsInFlight)
         var usageOwners: [String: AuthSwap$Codex.UsageOwner] = [:]
         for account in snapshot.accounts where !unresolved.contains(account.id) {
             guard case .codexHome(let home) = account.source else { continue }
@@ -117,13 +119,13 @@ final class UsageStore: ObservableObject {
                 continue
             }
             let previous = previousAccounts.first { $0.id == account.id }
+            let route = usageOwners[account.id]
             let replaced = previous.map {
                 runtime[account.id] == nil || $0.source != account.source
                     || $0.claudeConfigOwner != account.claudeConfigOwner
                     || $0.claudePrimaryOwner != account.claudePrimaryOwner
                     || $0.codexHomeOwner != account.codexHomeOwner
                     || $0.codexHomeMissingPath != account.codexHomeMissingPath
-                    || runtime[account.id]?.codexUsageOwner != usageOwners[account.id]
             } ?? false
             if replaced {
                 // A queued result must not populate a newly discovered owner.
@@ -131,7 +133,17 @@ final class UsageStore: ObservableObject {
                 retireUsage(account.id)
             }
             if !replaced, var existing = columns.first(where: { $0.id == account.id }) {
-                if existing.status == .unavailable {
+                let routeChanged = runtime[account.id]?.codexUsageOwner != route
+                if routeChanged, var state = runtime[account.id] {
+                    // A switch can move the same login to another directory.
+                    // Invalidate queued replies while keeping its saved epoch.
+                    state.generation = UUID()
+                    state.codexUsageOwner = route
+                    state.inFlight = false
+                    runtime[account.id] = state
+                }
+                let wasUnavailable = existing.status == .unavailable
+                if wasUnavailable {
                     if let state = runtime[account.id], state.backoffStep > 0, state.nextDue > now {
                         existing.status = .waiting(until: state.nextDue)
                     } else {
@@ -139,19 +151,21 @@ final class UsageStore: ObservableObject {
                     }
                 }
                 let cached = existing.updatedAt == nil ? cache.load(id: account.id) : nil
-                if existing.updatedAt != nil || cached != nil {
-                    switch usageMatches(account, loginID: runtime[account.id]?.loginID, route: usageOwners[account.id]) {
+                let loginID = runtime[account.id]?.loginID
+                if existing.updatedAt != nil || cached != nil || ((routeChanged || wasUnavailable) && loginID != nil) {
+                    switch usageMatches(account, loginID: loginID, route: route) {
                     case .some(true):
                         if let cached { Self.restoreUsage(cached, to: &existing) }
                     case .some(false):
                         retireUsage(account.id)
                         Self.clearUsage(&existing)
                         existing.status = .loading
-                        runtime[account.id] = Runtime(codexUsageOwner: usageOwners[account.id],
+                        runtime[account.id] = Runtime(codexUsageOwner: route,
                                                       nextDue: now.addingTimeInterval(Double(index) * Schedule.stagger),
                                                       loginID: nil)
                     case nil:
                         Self.clearUsage(&existing)
+                        existing.status = .unavailable
                     }
                 }
                 existing.isActive = account.isActive
@@ -164,16 +178,16 @@ final class UsageStore: ObservableObject {
                 column.isActive = account.isActive
                 var loginID = replaced ? nil : loginEpochs[account.id].flatMap { UUID(uuidString: $0) }
                 if let cached = cache.load(id: account.id) {
-                    switch usageMatches(account, loginID: loginID, route: usageOwners[account.id]) {
+                    switch usageMatches(account, loginID: loginID, route: route) {
                     case .some(true): Self.restoreUsage(cached, to: &column)
                     case .some(false):
                         retireUsage(account.id)
                         loginID = nil
-                    case nil: break // Keep unreadable or unowned data private until a verified poll.
+                    case nil: break // Keep unverified data private until a verified poll.
                     }
                 }
                 next.append(column)
-                runtime[account.id] = Runtime(codexUsageOwner: usageOwners[account.id],
+                runtime[account.id] = Runtime(codexUsageOwner: route,
                                               nextDue: now.addingTimeInterval(Double(index) * Schedule.stagger),
                                               loginID: loginID)
             }
@@ -193,7 +207,7 @@ final class UsageStore: ObservableObject {
     private func pump() {
         rediscover()
         let now = Date()
-        for account in accounts where !unavailableAccounts.contains(account.id) {
+        for account in accounts where accountIsAvailable(account.id) {
             guard var state = runtime[account.id], !state.inFlight, state.nextDue <= now else { continue }
             state.inFlight = true
             runtime[account.id] = state
@@ -217,14 +231,14 @@ final class UsageStore: ObservableObject {
     func refreshStale() {
         rediscover(force: true)   // свежий состав и подсветка активного на открытии
         let now = Date()
-        for account in accounts where !unavailableAccounts.contains(account.id) {
+        for account in accounts where accountIsAvailable(account.id) {
             guard var state = runtime[account.id], !state.inFlight else { continue }
             let column = columns.first(where: { $0.id == account.id })
             let lastSuccess = state.lastSuccessfulPoll ?? column?.updatedAt ?? cache.load(id: account.id)?.updatedAt
             let age = lastSuccess.map { now.timeIntervalSince($0) } ?? .greatestFiniteMagnitude
             guard age > Schedule.staleOnOpen else { continue }
             // Бэкофф 429 не сбрасываем: панель открыли — эндпоинт от этого не подобрел.
-            if case .waiting = column?.status ?? .ok, state.nextDue > now { continue }
+            if state.backoffStep > 0, state.nextDue > now { continue }
             state.nextDue = now
             runtime[account.id] = state
         }
@@ -255,7 +269,11 @@ final class UsageStore: ObservableObject {
 
     /// Обнаруженный аккаунт по id колонки — для меню удаления и подтверждения.
     func account(for id: String) -> DiscoveredAccount? {
-        unavailableAccounts.contains(id) ? nil : accounts.first { $0.id == id }
+        accountIsAvailable(id) ? accounts.first { $0.id == id } : nil
+    }
+
+    private func accountIsAvailable(_ id: String) -> Bool {
+        !unavailableAccounts.contains(id) && !removalsInFlight.contains(id)
     }
 
     /// Все обнаруженные аккаунты — чтобы отличить незавершённые профили
@@ -266,7 +284,7 @@ final class UsageStore: ObservableObject {
     /// и весь локальный след — кэш, своё имя, скрытие, историю, состояние
     /// уведомлений. После удаления колонка исчезает и сама не возвращается.
     func removeAccount(id: String) throws {
-        guard !unavailableAccounts.contains(id) else { throw AccountRemoval.Failure.busy }
+        guard accountIsAvailable(id) else { throw AccountRemoval.Failure.busy }
         guard let account = account(for: id) else { return }
         var removal: AccountRemoval.ClaudeRemoval?
         try AccountRemoval.remove(account, claudeRemoval: { removal = $0 })
@@ -274,7 +292,7 @@ final class UsageStore: ObservableObject {
     }
 
     func removeAccount(id: String, completion: @escaping (Result<Void, Error>) -> Void) {
-        guard !unavailableAccounts.contains(id) else { completion(.failure(AccountRemoval.Failure.busy)); return }
+        guard accountIsAvailable(id) else { completion(.failure(AccountRemoval.Failure.busy)); return }
         guard let account = account(for: id) else { completion(.success(())); return }
         removeAccount(account, completion: completion)
     }
@@ -282,11 +300,17 @@ final class UsageStore: ObservableObject {
     func removeAccount(_ account: DiscoveredAccount, expectedLogin: AuthSwap$Codex.ActionLogin? = nil,
                        expectedClaudeLogin: AccountRemoval.ClaudeActionLogin? = nil,
                        completion: @escaping (Result<Void, Error>) -> Void) {
-        guard !unavailableAccounts.contains(account.id) else { completion(.failure(AccountRemoval.Failure.busy)); return }
+        guard accountIsAvailable(account.id) else { completion(.failure(AccountRemoval.Failure.busy)); return }
+        removalsInFlight.insert(account.id)
         var removal: AccountRemoval.ClaudeRemoval?
         AccountRemoval.remove(account, claudeRemoval: { removal = $0 }, expectedLogin: expectedLogin,
                               expectedClaudeLogin: expectedClaudeLogin) { result in
-            if case .success = result { self.finishRemoval(account, claudeRemoval: removal) }
+            self.removalsInFlight.remove(account.id)
+            if case .success = result {
+                self.finishRemoval(account, claudeRemoval: removal)
+            } else {
+                self.rediscover(force: true)
+            }
             completion(result)
         }
     }
@@ -426,7 +450,7 @@ final class UsageStore: ObservableObject {
 
     private func canPublishPoll(_ id: String, generation: UUID) -> Bool {
         guard runtime[id]?.generation == generation else { return false }
-        guard !unavailableAccounts.contains(id) else {
+        guard accountIsAvailable(id) else {
             runtime[id]?.inFlight = false
             return false
         }

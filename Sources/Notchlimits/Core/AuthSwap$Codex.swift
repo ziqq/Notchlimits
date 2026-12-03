@@ -1552,9 +1552,10 @@ enum AuthSwap$Codex {
 
     /// Once Terminal has a parked primary's path, it can write there after
     /// routing changes. Record the handoff before returning that path.
-    static func loginHome(columnID: String, home: URL) throws -> URL {
+    static func loginHome(columnID: String, home: URL, expectedAccount: DiscoveredAccount? = nil) throws -> URL {
         lock.lock()
         defer { lock.unlock() }
+        if let expectedAccount { try requireActionOwner(expectedAccount, columnID: columnID, home: home) }
         let live = liveHome(columnID: columnID, home: home)
         if isSwapped, live.path == stashHome.path {
             let defaults = UserDefaults.standard
@@ -1584,13 +1585,6 @@ enum AuthSwap$Codex {
     }
 
     /// Polling follows the routed credentials; removal owns the profile itself.
-    /// Capture routing and physical identity together, including backup recovery.
-    static func usageOwner(columnID: String, home: URL) -> UsageOwner {
-        lock.lock()
-        defer { lock.unlock() }
-        return usageOwnerLocked(columnID: columnID, home: home)
-    }
-
     static func usageOwnerIfAvailable(columnID: String, home: URL) -> UsageOwner? {
         guard lock.try() else { return nil }
         defer { lock.unlock() }
@@ -1626,6 +1620,26 @@ enum AuthSwap$Codex {
             return .opaque(location, check)
         }
         return .unavailable
+    }
+
+    /// Validate the selection before stopping Desktop. Mutation still verifies
+    /// the same proofs again after Desktop exits.
+    static func preflightAction(for account: DiscoveredAccount, login: ActionLogin?) throws -> UsageOwner? {
+        if case .unavailable? = login { throw Failure.busy }
+        guard case .codexHome(let home) = account.source else { throw Failure.missingAuth }
+        lock.lock()
+        defer { lock.unlock() }
+        try recoverPrimaryReturnLocked()
+        try requireActionOwner(account, columnID: account.id, home: home)
+        try requireActionLogin(account, owner: login)
+        return account.id == defaultColumnID ? usageOwnerLocked(columnID: account.id, home: home) : nil
+    }
+
+    private static func requireActionOwner(_ account: DiscoveredAccount, columnID: String?, home: URL) throws {
+        let missingPrimary = columnID == defaultColumnID && isBaseHome(home)
+            && account.codexHomeMissingPath != nil
+            && account.codexHomeMissingPath == DirectoryIdentity.missingPath(home)
+        guard account.codexHomeOwner?.matches(home) == true || missingPrimary else { throw Failure.busy }
     }
 
     private static func requireActionLogin(_ account: DiscoveredAccount?, owner: ActionLogin?) throws {
@@ -2759,12 +2773,7 @@ enum AuthSwap$Codex {
         guard target.home.path == key, homeKey(home) == key else { throw Failure.busy }
         // A discovered column cannot authorize a replacement directory. Check
         // under the swap lock before restoring native auth or deleting a backup.
-        if let expectedAccount {
-            let missingPrimary = columnID == defaultColumnID && isBaseHome(home)
-                && expectedAccount.codexHomeMissingPath != nil
-                && expectedAccount.codexHomeMissingPath == DirectoryIdentity.missingPath(home)
-            guard expectedAccount.codexHomeOwner?.matches(home) == true || missingPrimary else { throw Failure.busy }
-        }
+        if let expectedAccount { try requireActionOwner(expectedAccount, columnID: columnID, home: home) }
         // Stale discovery or a caller without a column ID cannot authorize
         // deleting the primary through another name for its current backup.
         // The proven primary transaction removes credentials, never its home.

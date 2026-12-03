@@ -62,6 +62,7 @@ private enum Fixture {
     static var authReadRequiresPath: String?
     static var beforeDirectoryCreate: ((URL) throws -> Void)?
     static var beforeDirectoryMove: ((URL, URL) throws -> Void)?
+    static var beforeDirectoryRemoval: ((URL) throws -> Void)?
     static var beforeDefaultsSynchronization: (() -> Void)?
     static var authReadPaused = false
     static var releaseAuthRead = false
@@ -405,6 +406,7 @@ private final class FixtureFileManager: Foundation.FileManager, @unchecked Senda
     override var homeDirectoryForCurrentUser: URL { Fixture.root }
 
     override func removeItem(at url: URL) throws {
+        try Fixture.beforeDirectoryRemoval?(url)
         if let denied = Fixture.denyProfileRemoval,
            url.path == denied || url.lastPathComponent.hasPrefix(".removed-") {
             throw CocoaError(.fileWriteNoPermission)
@@ -586,6 +588,10 @@ enum DesktopApp {
     static var supportDirectory: URL { Fixture.root.appendingPathComponent("support") }
     static func url(bundleID: String) -> URL? { nil }
     static func isRunning(bundleID: String) -> Bool { Fixture.desktopRunning }
+    @MainActor static func performAccountOperation<T>(_ operation: @escaping () throws -> T,
+                                                      completion: @escaping (Result<T, Error>) -> Void) {
+        completion(Result(catching: operation))
+    }
     @MainActor static func stop(bundleID: String, appName: String,
                                completion: @escaping (Result<Void, Error>) -> Void) {
         Fixture.desktopStops += 1
@@ -2472,6 +2478,17 @@ enum Authentication {
         }
         try expect(store.columns.first(where: { $0.id == account.id })?.windows.first?.utilization == 12,
                    "Initial usage did not finish before the real switch")
+        let defaults = UserDefaults.standard
+        let id = account.id
+        let window = "main.primary_window"
+        let cacheKey = "cache." + id
+        let thresholdKey = id + "|" + window
+        guard let cache = defaults.data(forKey: cacheKey),
+              let epoch = (defaults.dictionary(forKey: "usageLoginEpochs") as? [String: String])?[id] else {
+            throw Failure(description: "Initial usage did not persist its cache and login epoch")
+        }
+        try expect(usageHistoryValues(id: id, window: window) == [12], "Initial usage did not persist its history")
+        defaults.set([thresholdKey: "none@80,95@96"], forKey: "notifiedThresholds")
         try AuthSwap$Codex.restoreDefault()
         store.rediscover(force: true)
         guard let current = store.account(for: account.id),
@@ -2484,6 +2501,10 @@ enum Authentication {
                    && logicalOwner.matches(logicalHome)
                    && Provider$Codex.parseAuth(snapshot.data)?.accountID == (primary ? "original-primary" : "original-selected"),
                    "Real restoration changed the logical owner or lost its original login")
+        try expect(defaults.data(forKey: cacheKey) == cache && usageHistoryValues(id: id, window: window) == [12]
+                   && (defaults.dictionary(forKey: "usageLoginEpochs") as? [String: String])?[id] == epoch
+                   && (defaults.dictionary(forKey: "notifiedThresholds") as? [String: String])?[thresholdKey] == "none@80,95@96",
+                   "Changing the route of the same login retired saved usage before re-polling")
         // A user refresh must recover normal polling on either old or new code;
         // this is a control, not an assertion about how soon a switch polls.
         store.refreshAll(force: true)
@@ -2494,6 +2515,9 @@ enum Authentication {
         try expect(store.columns.first(where: { $0.id == account.id })?.windows.first?.utilization == 84
                    && UsageCache().load(id: account.id)?.windows.first?.utilization == 84,
                    "The real switch left polling stuck on its previous route")
+        try expect(usageHistoryValues(id: id, window: window) == [12, 84]
+                   && (defaults.dictionary(forKey: "usageLoginEpochs") as? [String: String])?[id] == epoch,
+                   "Polling the new route lost the previous history or login epoch")
         try expect(await probe.completed == 2 && Fixture.usageCalls == 2 && Fixture.refreshCalls == 0,
                    "The real switch replayed a poll or refreshed a fresh grant")
         // This original discovery still authorizes its own physical directory.

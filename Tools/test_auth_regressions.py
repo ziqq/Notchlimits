@@ -87,6 +87,7 @@ import Foundation
 final class NSMenuItem { var representedObject: Any? }
 @MainActor final class RegressionProfileMenu {
     enum ModalResponse { case alertFirstButtonReturn }
+    var accountConfirmationPending = false
     var failure: Error?
     var beforeConfirmation: () -> Void = {}
     func runModalAbovePanel(_ alert: NSAlert) -> ModalResponse {

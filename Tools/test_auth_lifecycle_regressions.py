@@ -358,3 +358,6 @@ class AuthenticationLifecycleRegressions(unittest.TestCase):
 
     def test_claude_keychain_login_keeps_usage_when_managed_inventory_is_unreadable(self):
         self.check_scenario("usage-claude-inventory-outage")
+
+    def test_cli_profiles_keep_usage_when_credentials_or_inventory_are_unreadable(self):
+        self.check_scenario("usage-cli-file-outage")
