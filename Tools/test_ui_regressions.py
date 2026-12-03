@@ -6,6 +6,16 @@ import unittest
 from swift_regression import ROOT, compile_fixture, run_fixture
 
 
+class AccountMenuRegressions(unittest.TestCase):
+    def test_unavailable_accounts_disable_switch_and_remove_entries(self):
+        source = (ROOT / "Sources/Notchlimits/App/AppDelegate.swift").read_text()
+        for menu, action in (("removeSubmenu", "removeColumn"), ("submenu", "switchAppAccount")):
+            with self.subTest(action=action):
+                self.assertIn(f"{menu}.autoenablesItems = false", source)
+                entry = source.split(f"#selector({action}(_:))", 1)[1].split(f"{menu}.addItem(entry)", 1)[0]
+                self.assertIn("entry.isEnabled = store.account(for: column.id) != nil", entry)
+
+
 @unittest.skipUnless(sys.platform == "darwin", "Notchlimits runs on macOS")
 class TimeLabelRegressions(unittest.TestCase):
     @classmethod

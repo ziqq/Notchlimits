@@ -65,18 +65,17 @@ enum AccountSetup {
         if name.isEmpty {
             // Пока в ~/.codex подменён вход профиля (открыт в приложении),
             // основной живёт в запасе — туда и входим, чужой вход не трогаем.
-            let home = CodexAuthSwap.liveHome(columnID: CodexAuthSwap.defaultColumnID,
-                                              home: CodexAuthSwap.baseHome)
-            try? FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-            let script = """
-            #!/bin/zsh
-            # Notchlimits: Codex main account.
-            export CODEX_HOME="\(home.path)"
-            echo "\(L.t("setup.script.profile", target.mainLabel))"
-            echo "\(L.t("setup.script.hint"))"
-            "\(binary.path)" login
-            """
-            launch(script: script, in: target.mainScriptDirectory, completion: completion)
+            prepareCodexLoginHome(columnID: AuthSwap$Codex.defaultColumnID, home: AuthSwap$Codex.baseHome) { home, _ in
+                let script = """
+                #!/bin/zsh
+                # Notchlimits: Codex main account.
+                export CODEX_HOME="\(home.path)"
+                echo "\(L.t("setup.script.profile", target.mainLabel))"
+                echo "\(L.t("setup.script.hint"))"
+                "\(binary.path)" login
+                """
+                launch(script: script, in: target.mainScriptDirectory, completion: completion)
+            }
             return
         }
 
@@ -107,7 +106,7 @@ enum AccountSetup {
             }
             // Без папки конфига — базовая запись, её берёт голая `claude`.
             // Запись с хэшем, чью папку не нашли, во вход основного не превращаем.
-            guard configDir != nil || service == ClaudeKeychain.baseService else {
+            guard configDir != nil || service == AuthStorage$Claude.baseService else {
                 showAlert(title: L.t("setup.failed.title"), message: L.t("error.unknownSource"))
                 return
             }
@@ -124,13 +123,11 @@ enum AccountSetup {
             }
             // Входим туда, где вход колонки лежит прямо сейчас: для основного
             // аккаунта это может быть запас, пока в ~/.codex чужой.
-            let live = CodexAuthSwap.liveHome(columnID: account.id, home: home)
-            try? FileManager.default.createDirectory(at: live, withIntermediateDirectories: true)
-            let directory = CodexAuthSwap.isBaseHome(live) || live == CodexAuthSwap.stashHome
-                ? Target.codex.mainScriptDirectory
-                : live
-            let script = codexReloginScript(binary: binary, profileName: account.profileName, home: live)
-            launch(script: script, in: directory, completion: completion)
+            prepareCodexLoginHome(columnID: account.id, home: home, expectedAccount: account) { live, usesMainScript in
+                let directory = usesMainScript ? Target.codex.mainScriptDirectory : live
+                let script = codexReloginScript(binary: binary, profileName: account.profileName, home: live)
+                launch(script: script, in: directory, completion: completion)
+            }
 
         case .kimiHome(let home):
             cliRelogin(binary: BinaryLocator.kimi(), command: "kimi", variable: "KIMI_CODE_HOME",
@@ -140,6 +137,25 @@ enum AccountSetup {
                        path: auth, completion: completion)
         case .mock:
             return
+        }
+    }
+
+    private static func prepareCodexLoginHome(columnID: String, home: URL, expectedAccount: DiscoveredAccount? = nil,
+                                              completion: @escaping (URL, Bool) -> Void) {
+        guard AppSwitchState.inProgress.insert(.codex).inserted else {
+            showAlert(title: L.t("setup.failed.title"), message: L.t("appswitch.error.inProgress"))
+            return
+        }
+        DesktopApp.performAccountOperation({
+            let live = try AuthSwap$Codex.loginHome(columnID: columnID, home: home, expectedAccount: expectedAccount)
+            try? FileManager.default.createDirectory(at: live, withIntermediateDirectories: true)
+            return (live, AuthSwap$Codex.isBaseHome(live) || live == AuthSwap$Codex.stashHome)
+        }) { result in
+            defer { AppSwitchState.inProgress.remove(.codex) }
+            switch result {
+            case .success(let (live, usesMainScript)): completion(live, usesMainScript)
+            case .failure: showAlert(title: L.t("setup.failed.title"), message: L.t("appswitch.error.inProgress"))
+            }
         }
     }
 
@@ -217,16 +233,16 @@ enum AccountSetup {
         static let claude = Target(
             root: ProfileDirectories.claudeRoot,
             mainLabel: "~/.claude",
-            mainExists: { ClaudeKeychain.services().contains(ClaudeKeychain.baseService) },
+            mainExists: { AuthStorage$Claude.services().contains(AuthStorage$Claude.baseService) },
             mainScriptDirectory: DesktopApp.supportDirectory.appendingPathComponent("login/claude-main"))
 
         static let codex = Target(
             root: ProfileDirectories.codexRoot,
             mainLabel: "~/.codex",
             mainExists: {
-                let home = CodexAuthSwap.liveHome(columnID: CodexAuthSwap.defaultColumnID,
-                                                  home: CodexAuthSwap.baseHome)
-                return FileManager.default.fileExists(atPath: home.appendingPathComponent("auth.json").path)
+                let home = AuthSwap$Codex.liveHome(columnID: AuthSwap$Codex.defaultColumnID,
+                                                  home: AuthSwap$Codex.baseHome)
+                return AuthSwap$Codex.hasAuth(home: home)
             },
             mainScriptDirectory: DesktopApp.supportDirectory.appendingPathComponent("login/codex-main"))
     }
