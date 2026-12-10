@@ -231,6 +231,9 @@ enum AccountRemoval {
                 guard errno == EEXIST else { throw cliPOSIXError() }
             }
             guard cliFileProof(descriptor, staged) == receipt.files[original] else { throw Failure.busy }
+            // If rollback lost to a newer login, retire the old column state
+            // before removing the confirmed credential it could not restore.
+            if restoring { try recordCLIRetirement(receipt) }
             if unlinkat(descriptor, staged, 0) != 0, errno != ENOENT { throw cliPOSIXError() }
         }
         if !restoring { try recordCLIRetirement(receipt) }

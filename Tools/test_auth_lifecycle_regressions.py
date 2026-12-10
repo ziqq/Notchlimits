@@ -378,7 +378,7 @@ class AuthenticationLifecycleRegressions(unittest.TestCase):
         self.check_scenario("cli-removal-replay:unlink-fails")
 
     def test_cli_removal_recovers_across_process_exit(self):
-        for phase in ("prepare", "commit"):
+        for phase in ("prepare", "prepare-replacement", "commit"):
             with self.subTest(phase=phase), tempfile.TemporaryDirectory() as directory:
                 cut = swift_regression.run_fixture(self.executable, f"cli-removal-replay:{phase}-cut", directory)
                 self.assertEqual(cut.returncode, 75, cut.stdout + cut.stderr)

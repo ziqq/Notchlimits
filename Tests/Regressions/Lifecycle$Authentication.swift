@@ -695,6 +695,7 @@ enum Lifecycle$Authentication {
         let checkpoint = home.appendingPathComponent("cli-removal-defaults.plist")
         let window = LimitWindow(key: "usage", title: "Usage", utilization: 50, resetsAt: nil)
         let retiredName = "Previous login"
+        let replayWithReplacement = phase == "commit-replay" || phase == "prepare-replacement-replay"
 
         if !phase.hasSuffix("-replay") {
             for file in [first, second, peer] {
@@ -702,10 +703,11 @@ enum Lifecycle$Authentication {
                 try original.write(to: file)
             }
         }
-        if phase == "commit-replay" {
-            try expect(!manager.fileExists(atPath: first.path) && !manager.fileExists(atPath: second.path),
-                       "The commit cut left live paths instead of staged credentials")
-            try replacement.write(to: second)
+        if replayWithReplacement {
+            let replaced = phase == "commit-replay" ? second : first
+            try expect(!manager.fileExists(atPath: replaced.path),
+                       "The cut left the selected credential at its live path")
+            try replacement.write(to: replaced)
             let data = try Data(contentsOf: checkpoint)
             guard let defaults = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
                 throw Failure(description: "Invalid CLI removal defaults checkpoint")
@@ -714,7 +716,7 @@ enum Lifecycle$Authentication {
         }
 
         let store = UsageStore(providers: [:], discovery: Discovery$Real())
-        if phase == "commit-replay" {
+        if replayWithReplacement {
             let names = UserDefaults.standard.dictionary(forKey: "columnNames") as? [String: String]
             guard let id = names?.first(where: { $0.value == retiredName })?.key else {
                 throw Failure(description: "Missing retired CLI preferences at restart")
@@ -734,15 +736,20 @@ enum Lifecycle$Authentication {
         case "prepare-replay":
             try expect(try Data(contentsOf: first) == original && Data(contentsOf: second) == original,
                        "Prepared recovery did not restore both original credentials")
-        case "commit-replay":
-            try expect(try Data(contentsOf: second) == replacement && !manager.fileExists(atPath: first.path),
-                       "Committed recovery changed a newer login or restored the retired credentials")
+        case "commit-replay", "prepare-replacement-replay":
+            if phase == "commit-replay" {
+                try expect(try Data(contentsOf: second) == replacement && !manager.fileExists(atPath: first.path),
+                           "Committed recovery changed a newer login or restored the retired credentials")
+            } else {
+                try expect(try Data(contentsOf: first) == replacement && Data(contentsOf: second) == original,
+                           "Prepared recovery changed a newer login or its untouched sibling")
+            }
             let current = try currentUsageColumn(store, id: account.id)
             try expect(!store.hasHiddenColumns && current.customName == nil && current.windows.isEmpty
                        && UsageCache().load(id: account.id) == nil && history(account.id, window.key).isEmpty,
                        "A replacement login inherited the retired account's persisted state")
-        case "prepare-cut", "commit-cut", "unlink-fails":
-            if phase == "commit-cut" {
+        case "prepare-cut", "commit-cut", "prepare-replacement-cut", "unlink-fails":
+            if phase == "commit-cut" || phase == "prepare-replacement-cut" {
                 var cached = AccountColumn(id: account.id, provider: account.provider, profileName: account.profileName)
                 cached.windows = [window]
                 cached.updatedAt = Date()
@@ -755,7 +762,7 @@ enum Lifecycle$Authentication {
                 let data = try PropertyListSerialization.data(fromPropertyList: values, format: .binary, options: 0)
                 try data.write(to: checkpoint)
             }
-            CLIRepairFault.scenario = phase
+            CLIRepairFault.scenario = phase == "prepare-replacement-cut" ? "prepare-cut" : phase
             defer { CLIRepairFault.scenario = "" }
             let menu = RegressionProfileMenu(store: store)
             menu.remove(column: account.id)
