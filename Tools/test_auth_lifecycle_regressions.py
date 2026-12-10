@@ -361,3 +361,9 @@ class AuthenticationLifecycleRegressions(unittest.TestCase):
 
     def test_cli_profiles_keep_usage_when_credentials_or_inventory_are_unreadable(self):
         self.check_scenario("usage-cli-file-outage")
+
+    def test_remove_kimi_login_from_menu(self):
+        self.check_scenario("remove-cli-login:kimi")
+
+    def test_remove_grok_login_from_menu(self):
+        self.check_scenario("remove-cli-login:grok")

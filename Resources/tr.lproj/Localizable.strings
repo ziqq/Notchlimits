@@ -80,7 +80,7 @@
 
 // Удаление аккаунта
 "remove.title" = "%@ kaldırılsın mı?";
-"remove.body" = "Hesabın kimlik bilgileri kalıcı olarak silinecek. Geri getirmek için claude veya codex ile yeniden giriş yap.";
+"remove.body" = "Hesabın yerel oturum açma bilgileri kalıcı olarak silinecek. Hesabı yeniden bağlamak için ilgili hizmetin CLI aracında tekrar oturum aç.";
 "remove.delete" = "Sil";
 "remove.failed.title" = "Hesap kaldırılamadı";
 "remove.busy" = "Bu hesap güncelleniyor. İşlemin bitmesini bekleyip tekrar dene.";

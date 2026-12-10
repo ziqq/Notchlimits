@@ -289,6 +289,7 @@ final class UsageStore: ObservableObject {
     func removeAccount(id: String) throws {
         guard accountIsAvailable(id) else { throw AccountRemoval.Failure.busy }
         guard let account = account(for: id) else { return }
+        guard !cliPollIsRunning(for: account) else { throw AccountRemoval.Failure.busy }
         var removal: AccountRemoval.ClaudeRemoval?
         try AccountRemoval.remove(account, claudeRemoval: { removal = $0 })
         finishRemoval(account, claudeRemoval: removal)
@@ -302,12 +303,16 @@ final class UsageStore: ObservableObject {
 
     func removeAccount(_ account: DiscoveredAccount, expectedLogin: AuthSwap$Codex.ActionLogin? = nil,
                        expectedClaudeLogin: AccountRemoval.ClaudeActionLogin? = nil,
+                       expectedCLILogin: AccountRemoval.CLIActionLogin? = nil,
                        completion: @escaping (Result<Void, Error>) -> Void) {
-        guard accountIsAvailable(account.id) else { completion(.failure(AccountRemoval.Failure.busy)); return }
+        guard accountIsAvailable(account.id), !cliPollIsRunning(for: account) else {
+            completion(.failure(AccountRemoval.Failure.busy))
+            return
+        }
         removalsInFlight.insert(account.id)
         var removal: AccountRemoval.ClaudeRemoval?
         AccountRemoval.remove(account, claudeRemoval: { removal = $0 }, expectedLogin: expectedLogin,
-                              expectedClaudeLogin: expectedClaudeLogin) { result in
+                              expectedClaudeLogin: expectedClaudeLogin, expectedCLILogin: expectedCLILogin) { result in
             self.removalsInFlight.remove(account.id)
             if case .success = result {
                 self.finishRemoval(account, claudeRemoval: removal)
@@ -316,6 +321,11 @@ final class UsageStore: ObservableObject {
             }
             completion(result)
         }
+    }
+
+    /// These providers let the CLI subprocess refresh the same credentials.
+    private func cliPollIsRunning(for account: DiscoveredAccount) -> Bool {
+        (account.provider == .kimi || account.provider == .grok) && runtime[account.id]?.inFlight == true
     }
 
     private func finishRemoval(_ account: DiscoveredAccount,

@@ -80,9 +80,7 @@ struct Discovery$Real: AccountDiscovery {
                            profilePath: { $0 }, source: AccountSource.kimiHome) { directory in
             let credentials = directory.appendingPathComponent("credentials")
             return presence(of: credentials) {
-                try FileManager.default.contentsOfDirectory(atPath: credentials.path).contains {
-                    $0 == "kimi-code.json" || ($0.hasPrefix("kimi-code-") && $0.hasSuffix(".json"))
-                }
+                try FileManager.default.contentsOfDirectory(atPath: credentials.path).contains(where: AccountRemoval.isKimiCredential)
             }
         }
     }

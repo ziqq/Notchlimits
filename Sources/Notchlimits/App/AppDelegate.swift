@@ -154,7 +154,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let removeItem = NSMenuItem(title: L.t("menu.removeColumn"), action: nil, keyEquivalent: "")
         let removeSubmenu = NSMenu()
         removeSubmenu.autoenablesItems = false
-        let allColumns = store.columns.filter { $0.provider == .claude || $0.provider == .codex }
+        let allColumns = store.columns
         let orphans = orphanProfiles()
         if allColumns.isEmpty && orphans.isEmpty {
             let empty = NSMenuItem(title: L.t("menu.noColumns"), action: nil, keyEquivalent: "")
@@ -414,11 +414,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DesktopApp.performAccountOperation({
             let selectedLogin = AuthSwap$Codex.actionLogin(for: account)
             if case .unavailable? = selectedLogin { throw AccountRemoval.Failure.busy }
-            return (selectedLogin, AccountRemoval.claudeActionLogin(for: account))
+            return (selectedLogin, AccountRemoval.claudeActionLogin(for: account), try AccountRemoval.cliActionLogin(for: account))
         }) { [weak self] result in
             guard let self else { return }
             defer { self.accountConfirmationPending = false }
-            let selected: (AuthSwap$Codex.ActionLogin?, AccountRemoval.ClaudeActionLogin?)
+            let selected: (codex: AuthSwap$Codex.ActionLogin?, claude: AccountRemoval.ClaudeActionLogin?, cli: AccountRemoval.CLIActionLogin?)
             do { selected = try result.get() } catch {
                 self.errorAlert(L.t("remove.failed.title"), error)
                 return
@@ -435,7 +435,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             cancelButton.keyEquivalent = "\r"
             guard self.runModalAbovePanel(alert) == .alertFirstButtonReturn else { return }
 
-            self.store.removeAccount(account, expectedLogin: selected.0, expectedClaudeLogin: selected.1) { result in
+            self.store.removeAccount(account, expectedLogin: selected.codex, expectedClaudeLogin: selected.claude,
+                                     expectedCLILogin: selected.cli) { result in
                 if case .failure(let error) = result { self.errorAlert(L.t("remove.failed.title"), error) }
             }
         }

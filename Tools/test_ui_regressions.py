@@ -7,6 +7,11 @@ from swift_regression import ROOT, compile_fixture, run_fixture
 
 
 class AccountMenuRegressions(unittest.TestCase):
+    def test_remove_menu_includes_all_provider_columns(self):
+        source = (ROOT / "Sources/Notchlimits/App/AppDelegate.swift").read_text()
+        menu = source.split("let removeSubmenu = NSMenu()", 1)[1].split("removeItem.submenu", 1)[0]
+        self.assertRegex(menu, r"(?m)^\s*let allColumns = store\.columns$")
+
     def test_unavailable_accounts_disable_switch_and_remove_entries(self):
         source = (ROOT / "Sources/Notchlimits/App/AppDelegate.swift").read_text()
         for menu, action in (("removeSubmenu", "removeColumn"), ("submenu", "switchAppAccount")):

@@ -80,7 +80,7 @@
 
 // Удаление аккаунта
 "remove.title" = "Remover %@?";
-"remove.body" = "As credenciais da conta serão excluídas permanentemente. Entre novamente com claude ou codex para recuperá-la.";
+"remove.body" = "As credenciais locais da conta serão excluídas permanentemente. Para reconectar a conta, entre novamente pela CLI do serviço.";
 "remove.delete" = "Excluir";
 "remove.failed.title" = "Não foi possível remover a conta";
 "remove.busy" = "Esta conta está sendo atualizada. Aguarde a conclusão e tente novamente.";

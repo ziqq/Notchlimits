@@ -25,6 +25,99 @@ enum AccountRemoval {
         let retainedFile: DirectoryIdentity?
     }
 
+    struct CLIActionLogin {
+        fileprivate let source: AccountSource
+        fileprivate let directory: URL
+        fileprivate let owner: DirectoryIdentity
+        fileprivate let name: String?
+        fileprivate let files: [String: String]
+    }
+
+    static func isKimiCredential(_ name: String) -> Bool {
+        name == "kimi-code.json" || (name.hasPrefix("kimi-code-") && name.hasSuffix(".json"))
+    }
+
+    static func cliActionLogin(for account: DiscoveredAccount) throws -> CLIActionLogin? {
+        let directory: URL
+        let name: String?
+        switch account.source {
+        case .kimiHome(let home):
+            directory = home.appendingPathComponent("credentials")
+            name = nil
+        case .grokAuth(let auth):
+            directory = auth.deletingLastPathComponent()
+            name = auth.lastPathComponent
+        default:
+            return nil
+        }
+        let descriptor = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard descriptor >= 0 else { throw Failure.busy }
+        defer { close(descriptor) }
+        guard let owner = DirectoryIdentity.capture(descriptor: descriptor) else { throw Failure.busy }
+        let files = try cliCredentialFiles(in: directory, descriptor: descriptor, name: name)
+        guard !files.isEmpty, owner.matches(directory) else { throw Failure.busy }
+        return CLIActionLogin(source: account.source, directory: directory, owner: owner, name: name, files: files)
+    }
+
+    private static func cliCredentialFiles(in directory: URL, descriptor: Int32, name: String?) throws -> [String: String] {
+        let names: [String]
+        if let name {
+            names = [name]
+        } else {
+            names = try FileManager.default.contentsOfDirectory(atPath: directory.path).filter(isKimiCredential)
+        }
+        var proofs: [String: String] = [:]
+        for name in names {
+            guard let proof = cliFileProof(descriptor, name) else { throw Failure.busy }
+            proofs[name] = proof
+        }
+        return proofs
+    }
+
+    private static func cliFileProof(_ descriptor: Int32, _ name: String) -> String? {
+        var info = stat()
+        guard fstatat(descriptor, name, &info, AT_SYMLINK_NOFOLLOW) == 0,
+              info.st_mode & S_IFMT == S_IFREG else { return nil }
+        return "\(info.st_dev):\(info.st_ino):\(info.st_birthtimespec.tv_sec):\(info.st_birthtimespec.tv_nsec):"
+            + "\(info.st_size):\(info.st_mtimespec.tv_sec):\(info.st_mtimespec.tv_nsec)"
+    }
+
+    private static func removeCLILogin(_ login: CLIActionLogin) throws {
+        let directory = login.directory
+        let descriptor = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard descriptor >= 0 else { throw Failure.busy }
+        defer { close(descriptor) }
+        guard DirectoryIdentity.capture(descriptor: descriptor) == login.owner,
+              try cliCredentialFiles(in: directory, descriptor: descriptor, name: login.name) == login.files,
+              login.owner.matches(directory) else { throw Failure.busy }
+
+        // Retire only the selected sign-in files. A replacement that wins a
+        // rename race is restored, and the final unlink addresses staged names.
+        var staged: [(original: String, temporary: String)] = []
+        do {
+            for (name, proof) in login.files.sorted(by: { $0.key < $1.key }) {
+                guard cliFileProof(descriptor, name) == proof else { throw Failure.busy }
+                let temporary = ".notchlimits-removed-" + UUID().uuidString
+                guard renameatx_np(descriptor, name, descriptor, temporary, UInt32(RENAME_EXCL)) == 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                staged.append((name, temporary))
+                guard cliFileProof(descriptor, temporary) == proof else { throw Failure.busy }
+            }
+            guard login.owner.matches(directory) else { throw Failure.busy }
+        } catch {
+            for (name, temporary) in staged.reversed() {
+                _ = renameatx_np(descriptor, temporary, descriptor, name, UInt32(RENAME_EXCL))
+            }
+            throw error
+        }
+        for (_, temporary) in staged {
+            guard unlinkat(descriptor, temporary, 0) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+        }
+    }
+
     struct ClaudeActionLogin {
         fileprivate let directoryWasMissing: Bool
         fileprivate let matches: (URL) -> Bool
@@ -74,13 +167,12 @@ enum AccountRemoval {
     }
 
     enum Failure: LocalizedError {
-        case keychain(OSStatus), busy, unsupported
+        case keychain(OSStatus), busy
 
         var errorDescription: String? {
             switch self {
             case .keychain(let status): return SecCopyErrorMessageString(status, nil) as String?
             case .busy: return L.t("remove.busy")
-            case .unsupported: return L.t("error.unknownSource")
             }
         }
     }
@@ -104,6 +196,7 @@ enum AccountRemoval {
                        claudeRemoval: ((ClaudeRemoval) -> Void)? = nil,
                        expectedLogin: AuthSwap$Codex.ActionLogin? = nil,
                        expectedClaudeLogin: ClaudeActionLogin? = nil,
+                       expectedCLILogin: CLIActionLogin? = nil,
                        completion: @escaping (Result<Void, Error>) -> Void) {
         let provider = account.provider
         guard AppSwitchState.inProgress.insert(provider).inserted else {
@@ -113,6 +206,12 @@ enum AccountRemoval {
         let finish: (Result<Void, Error>) -> Void = { result in
             defer { AppSwitchState.inProgress.remove(provider) }
             completion(result)
+        }
+        if provider == .kimi || provider == .grok {
+            DesktopApp.performAccountOperation({
+                try remove(account, expectedCLILogin: expectedCLILogin)
+            }, completion: finish)
+            return
         }
         guard provider == .codex else {
             DesktopApp.performAccountOperation({
@@ -209,7 +308,8 @@ enum AccountRemoval {
     static func remove(_ account: DiscoveredAccount, requireIncomplete: Bool = false,
                        claudeRemoval: ((ClaudeRemoval) -> Void)? = nil,
                        expectedLogin: AuthSwap$Codex.ActionLogin? = nil,
-                       expectedClaudeLogin: ClaudeActionLogin? = nil) throws {
+                       expectedClaudeLogin: ClaudeActionLogin? = nil,
+                       expectedCLILogin: CLIActionLogin? = nil) throws {
         switch account.source {
         case .claudeKeychain(let service, let configDir):
             let directory = configDir ?? AuthStorage$Claude.configDirectory(for: service)
@@ -367,7 +467,10 @@ enum AccountRemoval {
             }
 
         case .kimiHome, .grokAuth:
-            throw Failure.unsupported
+            guard let login = try expectedCLILogin ?? cliActionLogin(for: account), login.source == account.source else {
+                throw Failure.busy
+            }
+            try removeCLILogin(login)
         case .mock:
             break
         }

@@ -38,6 +38,7 @@ enum Lifecycle$Authentication {
             case "usage-unavailable-backoff": try await preserveUsageBackoff()
             case "usage-claude-inventory-outage": try await preserveManagedClaudeUsage()
             case "usage-cli-file-outage": try preserveCLIUsage()
+            case "remove-cli-login": try removeCLILogin(kimi: parts[1] == "kimi")
             default: throw Failure(description: "Unknown authentication lifecycle scenario")
             }
         } catch { print("FAIL: \(error)"); exit(1) }
@@ -592,6 +593,54 @@ enum Lifecycle$Authentication {
         let restored = try currentUsageColumn(store, id: id)
         try expect(restored.fromCache && restored.windows == previous.windows && history(id, "five_hour") == [12],
                    "Managed Claude usage did not recover when the inventory returned")
+    }
+
+    @MainActor
+    private static func removeCLILogin(kimi: Bool) throws {
+        Fixture.keychainExists = false
+        let manager = Foundation.FileManager.default
+        let home = ProfileDirectories.home
+        let profile = home.appendingPathComponent(kimi ? ".kimi-code" : ".grok")
+        let directory = kimi ? profile.appendingPathComponent("credentials") : profile
+        let names = kimi ? ["kimi-code.json", "kimi-code-work.json"] : ["auth.json"]
+        let selected = names.map { directory.appendingPathComponent($0) }
+        let peer = home.appendingPathComponent(kimi ? ".kimi-code-profiles/peer/credentials/kimi-code.json"
+                                                   : ".grok-profiles/peer/auth.json")
+        let retained = [peer, profile.appendingPathComponent("config.toml"), directory.appendingPathComponent("other.json")]
+        for file in selected + retained {
+            try manager.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("{}".utf8).write(to: file)
+        }
+
+        let provider: Provider = kimi ? .kimi : .grok
+        let store = UsageStore(providers: [:], discovery: Discovery$Real())
+        store.rediscover(force: true)
+        guard let account = store.discoveredAccounts.first(where: { $0.provider == provider && $0.profileName == "main" }) else {
+            throw Failure(description: "Could not discover the CLI login")
+        }
+        let menu = RegressionProfileMenu(store: store)
+        menu.beforeConfirmation = { try! Data("{\"replacement\": true}".utf8).write(to: selected[0], options: .atomic) }
+        menu.remove(column: account.id)
+        try expect(menu.failure != nil && selected.allSatisfy { manager.fileExists(atPath: $0.path) },
+                   "A confirmation removed credentials that had since been replaced")
+
+        let window = LimitWindow(key: "usage", title: "Usage", utilization: 50, resetsAt: nil)
+        var cached = AccountColumn(id: account.id, provider: provider, profileName: account.profileName)
+        cached.windows = [window]
+        cached.updatedAt = Date()
+        UsageCache().save(cached)
+        _ = UsageHistory().record(columnID: account.id, window: window, now: Date())
+        menu.beforeConfirmation = {}
+        menu.failure = nil
+        menu.remove(column: account.id)
+        store.rediscover(force: true)
+        try expect(menu.failure == nil && selected.allSatisfy { !manager.fileExists(atPath: $0.path) }
+                   && retained.allSatisfy { manager.fileExists(atPath: $0.path) },
+                   "Removal did not restrict itself to the selected credentials")
+        try expect(store.account(for: account.id) == nil && !store.columns.contains { $0.id == account.id }
+                   && store.discoveredAccounts.contains { $0.provider == provider && $0.profileName == "peer" }
+                   && UsageCache().load(id: account.id) == nil && history(account.id, window.key).isEmpty,
+                   "Rediscovery retained the removed account or lost its peer")
     }
 
     @MainActor

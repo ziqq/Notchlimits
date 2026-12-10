@@ -80,7 +80,7 @@
 
 // Удаление аккаунта
 "remove.title" = "移除 %@？";
-"remove.body" = "該帳號的登入憑證將被永久刪除。用 claude 或 codex 重新登入即可復原。";
+"remove.body" = "此帳號的本機登入憑證將永久刪除。若要重新連結帳號，請透過對應服務的 CLI 重新登入。";
 "remove.delete" = "刪除";
 "remove.failed.title" = "無法移除帳號";
 "remove.busy" = "此帳號正在更新。請等待完成後重試。";
