@@ -24,6 +24,8 @@ final class UsageStore: ObservableObject {
     private var accounts: [DiscoveredAccount] = []
     private var unavailableAccounts: Set<String> = []
     private var removalsInFlight: Set<String> = []
+    private var cliPolls: [String: Task<Void, Never>] = [:]
+    private var cliRemovalPreparations: Set<String> = []
     private var tick: Timer?
     private var lastDiscovery: Date?
     private let cache = UsageCache()
@@ -78,6 +80,12 @@ final class UsageStore: ObservableObject {
         lastDiscovery = now
 
         let snapshot = discovery.discover(knownAccounts: accounts)
+        let retiredCLIAccounts = AccountRemoval.pendingCLIRetirements()
+        if !retiredCLIAccounts.isEmpty {
+            for id in retiredCLIAccounts.keys { clearRemovedAccountState(id) }
+            columns.removeAll { retiredCLIAccounts[$0.id] != nil }
+            AccountRemoval.acknowledgeCLIRetirements(retiredCLIAccounts)
+        }
         var unresolved = snapshot.unavailable.union(removalsInFlight)
         var usageOwners: [String: AuthSwap$Codex.UsageOwner] = [:]
         for account in snapshot.accounts where !unresolved.contains(account.id) {
@@ -211,10 +219,17 @@ final class UsageStore: ObservableObject {
         rediscover()
         let now = Date()
         for account in accounts where accountIsAvailable(account.id) {
-            guard var state = runtime[account.id], !state.inFlight, state.nextDue <= now else { continue }
+            guard !cliRemovalPreparations.contains(account.id), cliPolls[account.id] == nil,
+                  var state = runtime[account.id], !state.inFlight, state.nextDue <= now else { continue }
             state.inFlight = true
             runtime[account.id] = state
-            Task { await self.fetch(account, generation: state.generation) }
+            let usesCLI = account.provider == .kimi || account.provider == .grok
+            let poll = Task {
+                await self.fetch(account, generation: state.generation)
+                if usesCLI { self.cliPolls[account.id] = nil }
+            }
+            // Discovery may replace Runtime while the subprocess is still running.
+            if usesCLI { cliPolls[account.id] = poll }
         }
     }
 
@@ -283,13 +298,34 @@ final class UsageStore: ObservableObject {
     /// (папка есть, входа нет) от уже подключённых.
     var discoveredAccounts: [DiscoveredAccount] { accounts }
 
+    /// A CLI poll may refresh the files that will be captured for confirmation.
+    func prepareRemoval(for account: DiscoveredAccount, completion: @escaping () -> Void) {
+        guard account.provider == .kimi || account.provider == .grok else {
+            completion()
+            return
+        }
+        cliRemovalPreparations.insert(account.id)
+        if let poll = cliPolls[account.id] {
+            Task {
+                await poll.value
+                completion()
+            }
+        } else {
+            completion()
+        }
+    }
+
+    func finishRemovalPreparation(for account: DiscoveredAccount) {
+        cliRemovalPreparations.remove(account.id)
+    }
+
     /// Удалить аккаунт целиком: учётные данные (Keychain-запись / папку профиля)
     /// и весь локальный след — кэш, своё имя, скрытие, историю, состояние
     /// уведомлений. После удаления колонка исчезает и сама не возвращается.
     func removeAccount(id: String) throws {
         guard accountIsAvailable(id) else { throw AccountRemoval.Failure.busy }
         guard let account = account(for: id) else { return }
-        guard !cliPollIsRunning(for: account) else { throw AccountRemoval.Failure.busy }
+        guard cliPolls[id] == nil else { throw AccountRemoval.Failure.busy }
         var removal: AccountRemoval.ClaudeRemoval?
         try AccountRemoval.remove(account, claudeRemoval: { removal = $0 })
         finishRemoval(account, claudeRemoval: removal)
@@ -305,7 +341,7 @@ final class UsageStore: ObservableObject {
                        expectedClaudeLogin: AccountRemoval.ClaudeActionLogin? = nil,
                        expectedCLILogin: AccountRemoval.CLIActionLogin? = nil,
                        completion: @escaping (Result<Void, Error>) -> Void) {
-        guard accountIsAvailable(account.id), !cliPollIsRunning(for: account) else {
+        guard accountIsAvailable(account.id), cliPolls[account.id] == nil else {
             completion(.failure(AccountRemoval.Failure.busy))
             return
         }
@@ -323,11 +359,6 @@ final class UsageStore: ObservableObject {
         }
     }
 
-    /// These providers let the CLI subprocess refresh the same credentials.
-    private func cliPollIsRunning(for account: DiscoveredAccount) -> Bool {
-        (account.provider == .kimi || account.provider == .grok) && runtime[account.id]?.inFlight == true
-    }
-
     private func finishRemoval(_ account: DiscoveredAccount,
                                claudeRemoval: AccountRemoval.ClaudeRemoval?) {
         let id = account.id
@@ -336,6 +367,16 @@ final class UsageStore: ObservableObject {
             Task { await claude.accountRemoved(account, removal: claudeRemoval) }
         }
 
+        clearRemovedAccountState(id)
+        // Retire the old column before discovery can observe a same-name login
+        // created while its previous directory was staged for deletion.
+        accounts.removeAll { $0.id == id }
+        columns.removeAll { $0.id == id }
+        onColumnsChanged?()
+        rediscover(force: true)
+    }
+
+    private func clearRemovedAccountState(_ id: String) {
         retireUsage(id)
         runtime[id] = nil
         if customNames[id] != nil {
@@ -345,13 +386,6 @@ final class UsageStore: ObservableObject {
         if hidden.remove(id) != nil {
             UserDefaults.standard.set(Array(hidden), forKey: "hiddenColumns")
         }
-
-        // Retire the old column before discovery can observe a same-name login
-        // created while its previous directory was staged for deletion.
-        accounts.removeAll { $0.id == id }
-        columns.removeAll { $0.id == id }
-        onColumnsChanged?()
-        rediscover(force: true)
     }
 
     // MARK: - Опрос

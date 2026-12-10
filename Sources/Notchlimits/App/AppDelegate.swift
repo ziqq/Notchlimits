@@ -411,33 +411,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
               let account = store.account(for: id),
               let column = store.columns.first(where: { $0.id == id }) else { return }
         accountConfirmationPending = true
-        DesktopApp.performAccountOperation({
-            let selectedLogin = AuthSwap$Codex.actionLogin(for: account)
-            if case .unavailable? = selectedLogin { throw AccountRemoval.Failure.busy }
-            return (selectedLogin, AccountRemoval.claudeActionLogin(for: account), try AccountRemoval.cliActionLogin(for: account))
-        }) { [weak self] result in
-            guard let self else { return }
-            defer { self.accountConfirmationPending = false }
-            let selected: (codex: AuthSwap$Codex.ActionLogin?, claude: AccountRemoval.ClaudeActionLogin?, cli: AccountRemoval.CLIActionLogin?)
-            do { selected = try result.get() } catch {
-                self.errorAlert(L.t("remove.failed.title"), error)
-                return
-            }
-            let alert = NSAlert()
-            alert.alertStyle = .warning
-            alert.messageText = L.t("remove.title", column.header)
-            alert.informativeText = L.t("remove.body")
-            let deleteButton = alert.addButton(withTitle: L.t("remove.delete"))
-            let cancelButton = alert.addButton(withTitle: L.t("common.cancel"))
-            deleteButton.hasDestructiveAction = true
-            // Отмена — действие по умолчанию (Enter), чтобы не удалить случайно.
-            deleteButton.keyEquivalent = ""
-            cancelButton.keyEquivalent = "\r"
-            guard self.runModalAbovePanel(alert) == .alertFirstButtonReturn else { return }
+        let store: UsageStore = self.store
+        store.prepareRemoval(for: account) { [weak self] in
+            DesktopApp.performAccountOperation({
+                let selectedLogin = AuthSwap$Codex.actionLogin(for: account)
+                if case .unavailable? = selectedLogin { throw AccountRemoval.Failure.busy }
+                return (selectedLogin, AccountRemoval.claudeActionLogin(for: account), try AccountRemoval.cliActionLogin(for: account))
+            }) { [weak self] result in
+                defer {
+                    store.finishRemovalPreparation(for: account)
+                    self?.accountConfirmationPending = false
+                }
+                guard let self else { return }
+                let selected: (codex: AuthSwap$Codex.ActionLogin?, claude: AccountRemoval.ClaudeActionLogin?, cli: AccountRemoval.CLIActionLogin?)
+                do { selected = try result.get() } catch {
+                    self.errorAlert(L.t("remove.failed.title"), error)
+                    return
+                }
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = L.t("remove.title", column.header)
+                alert.informativeText = L.t("remove.body")
+                let deleteButton = alert.addButton(withTitle: L.t("remove.delete"))
+                let cancelButton = alert.addButton(withTitle: L.t("common.cancel"))
+                deleteButton.hasDestructiveAction = true
+                // Отмена — действие по умолчанию (Enter), чтобы не удалить случайно.
+                deleteButton.keyEquivalent = ""
+                cancelButton.keyEquivalent = "\r"
+                guard self.runModalAbovePanel(alert) == .alertFirstButtonReturn else { return }
 
-            self.store.removeAccount(account, expectedLogin: selected.codex, expectedClaudeLogin: selected.claude,
-                                     expectedCLILogin: selected.cli) { result in
-                if case .failure(let error) = result { self.errorAlert(L.t("remove.failed.title"), error) }
+                store.removeAccount(account, expectedLogin: selected.codex, expectedClaudeLogin: selected.claude,
+                                    expectedCLILogin: selected.cli) { result in
+                    if case .failure(let error) = result { self.errorAlert(L.t("remove.failed.title"), error) }
+                }
             }
         }
     }

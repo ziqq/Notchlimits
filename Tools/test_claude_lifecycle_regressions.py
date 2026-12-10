@@ -156,6 +156,13 @@ class ClaudeLifecycleRegressions(unittest.TestCase):
     def test_desktop_retirement_keeps_main_session_if_stub_deletion_did_not_occur(self):
         self.check_desktop_retirement_restart("before", case="desktop-stub")
 
+    def test_discovery_retries_retired_desktop_cleanup_off_main(self):
+        with tempfile.TemporaryDirectory(prefix="notchlimits-desktop-cleanup-", dir="/private/tmp") as directory:
+            cut = swift_regression.run_fixture(self.executable, "desktop-stub-cut:deleted", directory)
+            self.assertEqual(cut.returncode, 86, cut.stdout + cut.stderr)
+            replay = swift_regression.run_fixture(self.executable, "desktop-cleanup-replay", directory)
+            self.assertEqual(replay.returncode, 0, replay.stdout + replay.stderr)
+
     def test_desktop_retirement_reuses_session_after_verified_rollback_rename(self):
         self.check_desktop_retirement_restart("restored", case="desktop-rollback")
 

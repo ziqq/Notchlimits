@@ -86,13 +86,14 @@ final class NSAlert {
 import Foundation
 final class NSMenuItem { var representedObject: Any? }
 @MainActor final class RegressionProfileMenu {
-    enum ModalResponse { case alertFirstButtonReturn }
+    enum ModalResponse { case alertFirstButtonReturn, alertSecondButtonReturn }
     var accountConfirmationPending = false
     var failure: Error?
     var beforeConfirmation: () -> Void = {}
+    var confirmationResponse = ModalResponse.alertFirstButtonReturn
     func runModalAbovePanel(_ alert: NSAlert) -> ModalResponse {
         beforeConfirmation()
-        return .alertFirstButtonReturn
+        return confirmationResponse
     }
     func errorAlert(_ title: String, _ error: Error) { failure = error }
     func remove(path: String) {

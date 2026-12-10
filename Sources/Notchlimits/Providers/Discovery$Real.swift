@@ -75,12 +75,14 @@ struct Discovery$Real: AccountDiscovery {
     private func kimiAccounts(knownAccounts: [DiscoveredAccount], unavailable: inout Set<String>) -> [DiscoveredAccount] {
         let home = ProfileDirectories.home
         let primary = environmentPath("KIMI_CODE_HOME") ?? home.appendingPathComponent(".kimi-code")
+        func credentials(for home: URL) -> URL { home.appendingPathComponent("credentials") }
         return cliAccounts(provider: .kimi, primary: primary, root: home.appendingPathComponent(".kimi-code-profiles"),
                            knownAccounts: knownAccounts, unavailable: &unavailable,
-                           profilePath: { $0 }, source: AccountSource.kimiHome) { directory in
-            let credentials = directory.appendingPathComponent("credentials")
+                           profilePath: { $0 }, credentialPath: credentials, source: AccountSource.kimiHome) { directory in
+            let credentials = credentials(for: directory)
             return presence(of: credentials) {
-                try FileManager.default.contentsOfDirectory(atPath: credentials.path).contains(where: AccountRemoval.isKimiCredential)
+                try AccountRemoval.recoverCLIRemoval(in: credentials)
+                return try FileManager.default.contentsOfDirectory(atPath: credentials.path).contains(where: AccountRemoval.isKimiCredential)
             }
         }
     }
@@ -91,14 +93,17 @@ struct Discovery$Real: AccountDiscovery {
         let primary = environmentPath("GROK_AUTH_PATH") ?? grokHome.appendingPathComponent("auth.json")
         return cliAccounts(provider: .grok, primary: primary, root: home.appendingPathComponent(".grok-profiles"),
                            knownAccounts: knownAccounts, unavailable: &unavailable,
-                           profilePath: { $0.appendingPathComponent("auth.json") }, source: AccountSource.grokAuth) { auth in
-            presence(of: auth) { try auth.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile }
+                           profilePath: { $0.appendingPathComponent("auth.json") }, credentialPath: { $0 },
+                           source: AccountSource.grokAuth) { auth in
+            do { try AccountRemoval.recoverCLIRemoval(in: auth.deletingLastPathComponent(), authName: auth.lastPathComponent) }
+            catch { return nil }
+            return presence(of: auth) { try auth.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile }
         }
     }
 
     private func cliAccounts(provider: Provider, primary: URL, root: URL,
                              knownAccounts: [DiscoveredAccount], unavailable: inout Set<String>,
-                             profilePath: (URL) -> URL, source: (URL) -> AccountSource,
+                             profilePath: (URL) -> URL, credentialPath: (URL) -> URL, source: (URL) -> AccountSource,
                              exists: (URL) -> Bool?) -> [DiscoveredAccount] {
         var accounts: [DiscoveredAccount] = []
         var seen: Set<URL> = []
@@ -126,7 +131,7 @@ struct Discovery$Real: AccountDiscovery {
                 deferDiscovery(name: name, path: path)
                 return
             }
-            guard present, seen.insert(path.resolvingSymlinksInPath()).inserted else { return }
+            guard present, seen.insert(credentialPath(path).resolvingSymlinksInPath()).inserted else { return }
             accounts.append(DiscoveredAccount(id: id(for: path), provider: provider, profileName: name, source: source(path)))
         }
 

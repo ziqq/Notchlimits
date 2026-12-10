@@ -1,4 +1,20 @@
 // The harness prepends Authentication.swift's synthetic OS/network boundaries.
+private enum CLIRepairFault {
+    static var scenario = ""
+}
+
+func unlinkat(_ descriptor: Int32, _ path: UnsafePointer<CChar>, _ flags: Int32) -> Int32 {
+    let name = String(cString: path)
+    let staged = name.hasPrefix(".notchlimits-removed-")
+    if CLIRepairFault.scenario == "unlink-fails", staged, name.hasSuffix("-1") {
+        errno = EACCES
+        return -1
+    }
+    let result = Darwin.unlinkat(descriptor, path, flags)
+    if result == 0, CLIRepairFault.scenario == "commit-cut", staged { Darwin._exit(75) }
+    return result
+}
+
 private struct QueuedCodexUsage: UsageProvider {
     let beforePublication: () throws -> Void
 
@@ -20,6 +36,25 @@ private struct ExpiredUsage: UsageProvider {
     func fetch(_ account: DiscoveredAccount) async -> FetchOutcome { .reauth("Sign in again") }
 }
 
+@MainActor
+private final class PausedCLIUsage: UsageProvider {
+    private(set) var fetchCount = 0
+    private var firstPoll: CheckedContinuation<Void, Never>?
+
+    func fetch(_ account: DiscoveredAccount) async -> FetchOutcome {
+        fetchCount += 1
+        if fetchCount == 1 {
+            await withCheckedContinuation { firstPoll = $0 }
+        }
+        return .failure("Synthetic CLI result")
+    }
+
+    func finishFirstPoll() {
+        firstPoll?.resume()
+        firstPoll = nil
+    }
+}
+
 @main
 enum Lifecycle$Authentication {
     static func main() async {
@@ -38,6 +73,9 @@ enum Lifecycle$Authentication {
             case "usage-unavailable-backoff": try await preserveUsageBackoff()
             case "usage-claude-inventory-outage": try await preserveManagedClaudeUsage()
             case "usage-cli-file-outage": try preserveCLIUsage()
+            case "remove-cli-during-poll": try await removeCLILoginDuringPoll(cancel: parts[1] == "cancel")
+            case "cli-removal-replay": try replayCLIRemoval(phase: parts[1])
+            case "cli-removal-symlink": try removeSymlinkedCLILogin(kimi: parts[1] == "kimi")
             case "remove-cli-login": try removeCLILogin(kimi: parts[1] == "kimi")
             default: throw Failure(description: "Unknown authentication lifecycle scenario")
             }
@@ -641,6 +679,229 @@ enum Lifecycle$Authentication {
                    && store.discoveredAccounts.contains { $0.provider == provider && $0.profileName == "peer" }
                    && UsageCache().load(id: account.id) == nil && history(account.id, window.key).isEmpty,
                    "Rediscovery retained the removed account or lost its peer")
+    }
+
+    @MainActor
+    private static func replayCLIRemoval(phase: String) throws {
+        Fixture.keychainExists = false
+        let manager = Foundation.FileManager.default
+        let home = ProfileDirectories.home
+        let directory = home.appendingPathComponent(".kimi-code/credentials")
+        let first = directory.appendingPathComponent("kimi-code-work.json")
+        let second = directory.appendingPathComponent("kimi-code.json")
+        let peer = home.appendingPathComponent(".kimi-code-profiles/peer/credentials/kimi-code.json")
+        let original = Data("{\"login\":\"original\"}".utf8)
+        let replacement = Data("{\"login\":\"replacement\"}".utf8)
+        let checkpoint = home.appendingPathComponent("cli-removal-defaults.plist")
+        let window = LimitWindow(key: "usage", title: "Usage", utilization: 50, resetsAt: nil)
+        let retiredName = "Previous login"
+
+        if !phase.hasSuffix("-replay") {
+            for file in [first, second, peer] {
+                try manager.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try original.write(to: file)
+            }
+        }
+        if phase == "commit-replay" {
+            try expect(!manager.fileExists(atPath: first.path) && !manager.fileExists(atPath: second.path),
+                       "The commit cut left live paths instead of staged credentials")
+            try replacement.write(to: second)
+            let data = try Data(contentsOf: checkpoint)
+            guard let defaults = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
+                throw Failure(description: "Invalid CLI removal defaults checkpoint")
+            }
+            for (key, value) in defaults { UserDefaults.standard.set(value, forKey: key) }
+        }
+
+        let store = UsageStore(providers: [:], discovery: Discovery$Real())
+        if phase == "commit-replay" {
+            let names = UserDefaults.standard.dictionary(forKey: "columnNames") as? [String: String]
+            guard let id = names?.first(where: { $0.value == retiredName })?.key else {
+                throw Failure(description: "Missing retired CLI preferences at restart")
+            }
+            try expect(store.hasHiddenColumns && UsageCache().load(id: id) != nil && history(id, window.key) == [50],
+                       "The restart did not load the retired login's persisted state")
+        }
+        store.rediscover(force: true)
+        guard let account = store.discoveredAccounts.first(where: { $0.provider == .kimi && $0.profileName == "main" }) else {
+            throw Failure(description: "Could not discover the original, restored or replacement CLI login")
+        }
+        func repairFiles() throws -> [String] {
+            try manager.contentsOfDirectory(atPath: directory.path).filter { $0.hasPrefix(".notchlimits-") }
+        }
+
+        switch phase {
+        case "prepare-replay":
+            try expect(try Data(contentsOf: first) == original && Data(contentsOf: second) == original,
+                       "Prepared recovery did not restore both original credentials")
+        case "commit-replay":
+            try expect(try Data(contentsOf: second) == replacement && !manager.fileExists(atPath: first.path),
+                       "Committed recovery changed a newer login or restored the retired credentials")
+            let current = try currentUsageColumn(store, id: account.id)
+            try expect(!store.hasHiddenColumns && current.customName == nil && current.windows.isEmpty
+                       && UsageCache().load(id: account.id) == nil && history(account.id, window.key).isEmpty,
+                       "A replacement login inherited the retired account's persisted state")
+        case "prepare-cut", "commit-cut", "unlink-fails":
+            if phase == "commit-cut" {
+                var cached = AccountColumn(id: account.id, provider: account.provider, profileName: account.profileName)
+                cached.windows = [window]
+                cached.updatedAt = Date()
+                UsageCache().save(cached)
+                _ = UsageHistory().record(columnID: account.id, window: window, now: Date())
+                store.setCustomName(retiredName, for: account.id)
+                store.setHidden(account.id, hidden: true)
+                // The fixture models UserDefaults in memory, so carry its pre-crash values across processes.
+                let values = UserDefaults.standard.dictionaryRepresentation()
+                let data = try PropertyListSerialization.data(fromPropertyList: values, format: .binary, options: 0)
+                try data.write(to: checkpoint)
+            }
+            CLIRepairFault.scenario = phase
+            defer { CLIRepairFault.scenario = "" }
+            let menu = RegressionProfileMenu(store: store)
+            menu.remove(column: account.id)
+            guard phase == "unlink-fails" else { throw Failure(description: "The removal cut was not reached") }
+            try expect(menu.failure != nil && !manager.fileExists(atPath: first.path) && !manager.fileExists(atPath: second.path),
+                       "The second unlink fault did not reach committed cleanup")
+            try expect(try repairFiles().filter({ $0.hasPrefix(".notchlimits-removed-") }).count == 1,
+                       "Committed cleanup did not retain its remaining credential for retry")
+            try expect(try currentUsageColumn(store, id: account.id).status == .unavailable,
+                       "Discovery treated an incomplete removal as a proven logout")
+            CLIRepairFault.scenario = ""
+            store.rediscover(force: true)
+            try expect(!store.columns.contains { $0.id == account.id },
+                       "Completed cleanup did not retire the removed account")
+        default:
+            throw Failure(description: "Unknown CLI replay phase")
+        }
+
+        try expect(try repairFiles().isEmpty, "Completed replay left staged credentials or a receipt")
+        try expect(try Data(contentsOf: peer) == original
+                   && store.discoveredAccounts.contains { $0.provider == .kimi && $0.profileName == "peer" },
+                   "CLI removal replay changed an independent profile")
+    }
+
+    @MainActor
+    private static func removeSymlinkedCLILogin(kimi: Bool) throws {
+        Fixture.keychainExists = false
+        let manager = Foundation.FileManager.default
+        let home = ProfileDirectories.home
+        let link = home.appendingPathComponent(kimi ? ".kimi-code/credentials" : ".grok")
+        let originalDirectory = home.appendingPathComponent("original-storage")
+        let replacementDirectory = home.appendingPathComponent("replacement-storage")
+        let name = kimi ? "kimi-code.json" : "auth.json"
+        let original = originalDirectory.appendingPathComponent(name)
+        let replacement = replacementDirectory.appendingPathComponent(name)
+        let originalData = Data("{\"login\":\"original\"}".utf8)
+        let replacementData = Data("{\"login\":\"replacement\"}".utf8)
+        for directory in [link.deletingLastPathComponent(), originalDirectory, replacementDirectory] {
+            try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+        try originalData.write(to: original)
+        try replacementData.write(to: replacement)
+        try manager.createSymbolicLink(at: link, withDestinationURL: originalDirectory)
+        if kimi {
+            let alias = home.appendingPathComponent(".kimi-code-profiles/alias/credentials")
+            try manager.createDirectory(at: alias.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try manager.createSymbolicLink(at: alias, withDestinationURL: originalDirectory)
+        }
+
+        let provider: Provider = kimi ? .kimi : .grok
+        let store = UsageStore(providers: [:], discovery: Discovery$Real())
+        store.rediscover(force: true)
+        let accounts = store.discoveredAccounts.filter { $0.provider == provider }
+        guard accounts.count == 1, let account = accounts.first, account.profileName == "main" else {
+            throw Failure(description: "The symbolic link did not produce exactly one discovered CLI account")
+        }
+        func retarget(to directory: URL) throws {
+            try manager.removeItem(at: link)
+            try manager.createSymbolicLink(at: link, withDestinationURL: directory)
+        }
+
+        let menu = RegressionProfileMenu(store: store)
+        var retargeted = false
+        menu.beforeConfirmation = {
+            do {
+                try retarget(to: replacementDirectory)
+                retargeted = true
+            } catch {}
+        }
+        menu.remove(column: account.id)
+        try expect(retargeted && menu.failure != nil, "A confirmation succeeded after the CLI alias was retargeted")
+        try expect(try Data(contentsOf: original) == originalData && Data(contentsOf: replacement) == replacementData,
+                   "Retargeting the alias caused the old or new login to be removed")
+
+        try retarget(to: originalDirectory)
+        store.rediscover(force: true)
+        menu.beforeConfirmation = {}
+        menu.failure = nil
+        menu.remove(column: account.id)
+        try expect(menu.failure == nil && !manager.fileExists(atPath: original.path)
+                   && !store.discoveredAccounts.contains { $0.provider == provider },
+                   "A stable CLI alias did not remove its selected account")
+        try expect(try Data(contentsOf: replacement) == replacementData
+                   && manager.destinationOfSymbolicLink(atPath: link.path) == originalDirectory.path,
+                   "Removing a login also removed the alias or touched the other target")
+    }
+
+    @MainActor
+    private static func removeCLILoginDuringPoll(cancel: Bool) async throws {
+        Fixture.keychainExists = false
+        let manager = Foundation.FileManager.default
+        let provider: Provider = cancel ? .grok : .kimi
+        let path = cancel ? ".grok/auth.json" : ".kimi-code/credentials/kimi-code.json"
+        let credential = ProfileDirectories.home.appendingPathComponent(path)
+        try manager.createDirectory(at: credential.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let previous = Data("{}".utf8)
+        let refreshed = Data("{\"refreshed\": true}".utf8)
+        try previous.write(to: credential)
+
+        let poller = PausedCLIUsage()
+        defer { poller.finishFirstPoll() }
+        let store = UsageStore(providers: [provider: poller], discovery: Discovery$Real())
+        store.refreshStale()
+        guard let account = store.discoveredAccounts.first(where: { $0.provider == provider }) else {
+            throw Failure(description: "Could not discover the CLI login")
+        }
+        func waitFor(_ description: String, _ condition: () -> Bool) async throws {
+            for _ in 0..<400 {
+                if condition() { return }
+                try await Task.sleep(nanoseconds: 5_000_000)
+            }
+            throw Failure(description: description)
+        }
+        try await waitFor("Panel open did not start the CLI poll") { poller.fetchCount == 1 }
+
+        // Discovery can drop and recreate the column while its process remains active.
+        try manager.removeItem(at: credential)
+        store.rediscover(force: true)
+        try expect(store.account(for: account.id) == nil, "Discovery kept the missing CLI login")
+        try previous.write(to: credential)
+        store.rediscover(force: true)
+
+        let menu = RegressionProfileMenu(store: store)
+        if cancel { menu.confirmationResponse = .alertSecondButtonReturn }
+        var confirmedAfterRefresh = false
+        menu.beforeConfirmation = {
+            confirmedAfterRefresh = (try? Data(contentsOf: credential)) == refreshed
+            store.refreshAll()
+        }
+        menu.remove(column: account.id)
+        try expect(menu.accountConfirmationPending && menu.failure == nil,
+                   "Removal did not wait for the active CLI process")
+        try refreshed.write(to: credential, options: .atomic)
+        poller.finishFirstPoll()
+        try await waitFor("The CLI removal dialog did not finish") { !menu.accountConfirmationPending }
+        try expect(confirmedAfterRefresh && menu.failure == nil,
+                   "Removal did not capture the CLI credentials after the poll drained")
+
+        if cancel {
+            try expect(try Data(contentsOf: credential) == refreshed, "Cancellation removed CLI credentials")
+            store.refreshAll()
+            try await waitFor("Cancel left subsequent CLI polls paused") { poller.fetchCount == 2 }
+        } else {
+            try expect(!manager.fileExists(atPath: credential.path) && store.account(for: account.id) == nil,
+                       "A new poll during confirmation blocked the admitted CLI removal")
+        }
     }
 
     @MainActor

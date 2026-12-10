@@ -159,6 +159,25 @@ final class AppSwitcher$Claude: AppAccountSwitcher {
     }
 
     private static var retirements: URL { root.appendingPathComponent(".retirements", isDirectory: true) }
+    private static let retiredSessionPrefix = ".desktop-"
+    private static let retirementCleanup = DispatchQueue(label: "dev.ustinoff.notchlimits.claude-desktop-cleanup",
+                                                          qos: .utility)
+
+    private static func isRetiredSession(_ file: URL) -> Bool {
+        let name = file.lastPathComponent
+        return name.hasPrefix(retiredSessionPrefix)
+            && UUID(uuidString: String(name.dropFirst(retiredSessionPrefix.count))) != nil
+    }
+
+    private static func stageRetiredSession(_ data: URL, generation: UUID) throws {
+        let archived = retirements.appendingPathComponent(retiredSessionPrefix + generation.uuidString)
+        if renamex_np(data.path, archived.path, UInt32(RENAME_EXCL)) == 0 { return }
+        let error = errno
+        // A previous discovery may have staged the data before it removed the receipt.
+        guard (error == EEXIST || error == ENOENT), DirectoryIdentity.missingPath(data) != nil else {
+            throw POSIXError(POSIXErrorCode(rawValue: error) ?? .EIO)
+        }
+    }
 
     private static func receipt(for columnID: String) -> URL {
         let name = SHA256.hash(data: Data(columnID.utf8)).map { String(format: "%02x", $0) }.joined()
@@ -191,7 +210,8 @@ final class AppSwitcher$Claude: AppAccountSwitcher {
         return base + "-" + generation
     }
 
-    private static func finish(_ retirement: Retirement, removingOldData: Bool) throws {
+    private static func finish(_ retirement: Retirement, removingOldData: Bool,
+                               deferringCleanup: Bool = false) throws {
         let defaults = UserDefaults.standard
         if key(for: retirement.columnID) == retirement.previousKey {
             var generations = defaults.dictionary(forKey: generationsKey) as? [String: String] ?? [:]
@@ -201,7 +221,12 @@ final class AppSwitcher$Claude: AppAccountSwitcher {
         guard defaults.synchronize() else { throw RetiredAccount() }
         // A running Desktop may recreate this path. Its generation is retired.
         if removingOldData {
-            try? FileManager.default.removeItem(at: root.appendingPathComponent(retirement.previousKey, isDirectory: true))
+            let data = root.appendingPathComponent(retirement.previousKey, isDirectory: true)
+            if deferringCleanup {
+                try stageRetiredSession(data, generation: retirement.generation)
+            } else {
+                try? FileManager.default.removeItem(at: data)
+            }
         }
         try FileManager.default.removeItem(at: receipt(for: retirement.columnID))
     }
@@ -213,8 +238,12 @@ final class AppSwitcher$Claude: AppAccountSwitcher {
         try FileManager.default.removeItem(at: receipt(for: retirement.columnID))
     }
 
-    private static func recover(_ retirement: Retirement, underLease: (() throws -> Void)? = nil) throws {
-        guard retirement.nativeFallback != nil else { try recoverDesktop(retirement); return }
+    private static func recover(_ retirement: Retirement, underLease: (() throws -> Void)? = nil,
+                                deferringCleanup: Bool = false) throws {
+        guard retirement.nativeFallback != nil else {
+            try recoverDesktop(retirement, deferringCleanup: deferringCleanup)
+            return
+        }
         // The receipt is visible before the file moves. Keep preparation and
         // replay under the same native leases even when the checkpoint is absent.
         func reconcile(_ validate: () throws -> Void) throws {
@@ -222,7 +251,7 @@ final class AppSwitcher$Claude: AppAccountSwitcher {
                   saved.generation == retirement.generation else { return }
             try recoverNativeFallback(saved, validating: validate)
             try validate()
-            try recoverDesktop(saved)
+            try recoverDesktop(saved, deferringCleanup: deferringCleanup)
         }
         if let underLease { try reconcile(underLease) }
         else {
@@ -232,9 +261,9 @@ final class AppSwitcher$Claude: AppAccountSwitcher {
         }
     }
 
-    private static func recoverDesktop(_ retirement: Retirement) throws {
+    private static func recoverDesktop(_ retirement: Retirement, deferringCleanup: Bool) throws {
         if retirement.removed {
-            try finish(retirement, removingOldData: true)
+            try finish(retirement, removingOldData: true, deferringCleanup: deferringCleanup)
             return
         }
         guard let current = retirement.currentLogin() else { return }
@@ -253,7 +282,8 @@ final class AppSwitcher$Claude: AppAccountSwitcher {
         guard current.directory != nil || !current.hasCredential else { return }
         // An independently written login can use a fresh Desktop without
         // touching the previous session when deletion could not be proved.
-        try finish(retirement, removingOldData: !current.hasCredential && retirement.previousLogin?.hasCredential == true)
+        try finish(retirement, removingOldData: !current.hasCredential && retirement.previousLogin?.hasCredential == true,
+                   deferringCleanup: deferringCleanup)
     }
 
     private static func hasNativeFallbackCheckpoint(_ retirement: Retirement) -> Bool {
@@ -290,9 +320,17 @@ final class AppSwitcher$Claude: AppAccountSwitcher {
 
     static func recoverInterruptedRemovals() {
         AuthStorage$Claude.recoverSharedPrimaryRemoval()
-        let files = (try? FileManager.default.contentsOfDirectory(at: retirements, includingPropertiesForKeys: nil)) ?? []
-        for file in files {
-            if let retirement = try? load(from: file) { try? recover(retirement) }
+        let archives = retirements
+        guard let files = try? FileManager.default.contentsOfDirectory(at: archives, includingPropertiesForKeys: nil),
+              !files.isEmpty else { return }
+        for file in files where !isRetiredSession(file) {
+            if let retirement = try? load(from: file) { try? recover(retirement, deferringCleanup: true) }
+        }
+        // Each archive is already disconnected from its live generation. Leave
+        // it in place on exit or cleanup failure so the next discovery can retry.
+        retirementCleanup.async {
+            let files = (try? FileManager.default.contentsOfDirectory(at: archives, includingPropertiesForKeys: nil)) ?? []
+            for file in files where isRetiredSession(file) { try? FileManager.default.removeItem(at: file) }
         }
     }
 

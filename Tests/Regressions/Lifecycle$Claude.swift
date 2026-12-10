@@ -184,6 +184,8 @@ enum Lifecycle$Claude {
                 try desktopStubCut(deleted: args[1] == "deleted")
             case "desktop-stub-replay":
                 try desktopStubReplay(deleted: args[1] == "deleted")
+            case "desktop-cleanup-replay":
+                try await desktopCleanupReplay()
             case "desktop-rollback-cut":
                 try desktopRollbackCut(selected: args[1] != "restored")
             case "desktop-rollback-replay":
@@ -446,6 +448,52 @@ enum Lifecycle$Claude {
         try expect((try desktopDirectory().path == previous.path) == !deleted
                    && manager.fileExists(atPath: marker.path) == !deleted,
                    "Replaying stub removal reused a retired Desktop or discarded an unchanged session")
+    }
+
+    @MainActor
+    private static func desktopCleanupReplay() async throws {
+        let id = "claude:" + AuthStorage$Claude.baseService
+        let root = DesktopApp.supportDirectory.appendingPathComponent("claude-app")
+        let previous = root.appendingPathComponent(AccountSwitcher.slug(id))
+        let archives = root.appendingPathComponent(".retirements")
+        let manager = Foundation.FileManager.default
+        try expect(manager.fileExists(atPath: previous.appendingPathComponent("session").path),
+                   "The interrupted process did not leave a Desktop session")
+
+        Fixture.claudeEntries = [:]
+        let refused = DispatchSemaphore(value: 0)
+        let allowCleanup = DispatchSemaphore(value: 0)
+        Fixture.beforeDirectoryRemoval = { directory in
+            guard manager.fileExists(atPath: directory.appendingPathComponent("session").path),
+                  allowCleanup.wait(timeout: .now()) == .timedOut else { return }
+            if !Thread.isMainThread { refused.signal() }
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        _ = Discovery$Real().discover()
+        try expect(!manager.fileExists(atPath: previous.path),
+                   "Discovery left the retired Desktop path in place when recursive cleanup was refused")
+        let replacement = root.appendingPathComponent(AppSwitcher$Claude.key(for: id))
+        try expect(replacement.path != previous.path, "Discovery reused the retired Desktop generation")
+        try expect(refused.wait(timeout: .now() + 3) == .success,
+                   "Desktop cleanup did not attempt to delete the archived session outside the main thread")
+
+        let staged = try manager.contentsOfDirectory(at: archives, includingPropertiesForKeys: nil).filter {
+            manager.fileExists(atPath: $0.appendingPathComponent("session").path)
+        }
+        try expect(staged.count == 1, "The refused cleanup did not retain its staged session for retry")
+        try manager.createDirectory(at: replacement, withIntermediateDirectories: true)
+        let marker = replacement.appendingPathComponent("session")
+        try Data("replacement session".utf8).write(to: marker)
+
+        allowCleanup.signal()
+        _ = Discovery$Real().discover()
+        let deadline = Date().addingTimeInterval(3)
+        while manager.fileExists(atPath: staged[0].path), Date() < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        try expect(!manager.fileExists(atPath: staged[0].path), "The next discovery did not retry Desktop cleanup")
+        try expect(try String(contentsOf: marker, encoding: .utf8) == "replacement session",
+                   "Retry removed the replacement Desktop generation")
     }
 
     private static var sharedPrimaryCheckpoint: URL {

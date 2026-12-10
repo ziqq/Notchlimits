@@ -14,6 +14,12 @@ class AuthenticationLifecycleRegressions(unittest.TestCase):
         fixture = tempfile.TemporaryDirectory(prefix="notchlimits-auth-lifecycle-")
         cls.addClassCleanup(fixture.cleanup)
         support = (swift_regression.FIXTURES / "Authentication.swift").read_text().split("\n@main\n", 1)[0]
+        rename = "return Darwin.renameatx_np(fromFD, from, toFD, to, flags)"
+        assert support.count(rename) == 1
+        support = support.replace(rename, """let result = Darwin.renameatx_np(fromFD, from, toFD, to, flags)
+    if result == 0, CLIRepairFault.scenario == "prepare-cut",
+       String(cString: to).hasPrefix(".notchlimits-removed-") { Darwin._exit(75) }
+    return result""")
         scenarios = (swift_regression.FIXTURES / "Lifecycle$Authentication.swift").read_text()
         cls.fixture_path = pathlib.Path(fixture.name) / "Lifecycle$Authentication.swift"
         cls.fixture_path.write_text(support + "\n" + scenarios)
@@ -361,6 +367,28 @@ class AuthenticationLifecycleRegressions(unittest.TestCase):
 
     def test_cli_profiles_keep_usage_when_credentials_or_inventory_are_unreadable(self):
         self.check_scenario("usage-cli-file-outage")
+
+    def test_cli_removal_waits_for_the_active_poll(self):
+        self.check_scenario("remove-cli-during-poll:confirm")
+
+    def test_cancelling_cli_removal_allows_polling_to_resume(self):
+        self.check_scenario("remove-cli-during-poll:cancel")
+
+    def test_cli_removal_retries_an_interrupted_cleanup(self):
+        self.check_scenario("cli-removal-replay:unlink-fails")
+
+    def test_cli_removal_recovers_across_process_exit(self):
+        for phase in ("prepare", "commit"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as directory:
+                cut = swift_regression.run_fixture(self.executable, f"cli-removal-replay:{phase}-cut", directory)
+                self.assertEqual(cut.returncode, 75, cut.stdout + cut.stderr)
+                replay = swift_regression.run_fixture(self.executable, f"cli-removal-replay:{phase}-replay", directory)
+                self.assertEqual(replay.returncode, 0, replay.stdout + replay.stderr)
+
+    def test_remove_cli_login_when_credentials_parent_is_symlinked(self):
+        for provider in ("kimi", "grok"):
+            with self.subTest(provider=provider):
+                self.check_scenario(f"cli-removal-symlink:{provider}")
 
     def test_remove_kimi_login_from_menu(self):
         self.check_scenario("remove-cli-login:kimi")

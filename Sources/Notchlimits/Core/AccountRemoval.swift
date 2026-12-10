@@ -1,10 +1,13 @@
 import Foundation
+import CryptoKit
 import Security
 import Darwin
 
 /// Remove credentials and managed profile directories; preserve the main CLI config.
 enum AccountRemoval {
     private static let claudeRetirementLock = NSLock()
+    private static let cliRetirementLock = NSLock()
+    private static let cliRetirementsKey = "pendingCLIRetirements"
 
     /// Discovery must not replay a receipt during a manual account operation.
     static func recoverInterruptedClaudeRemovals() {
@@ -26,11 +29,37 @@ enum AccountRemoval {
     }
 
     struct CLIActionLogin {
+        fileprivate let columnID: String
         fileprivate let source: AccountSource
         fileprivate let directory: URL
         fileprivate let owner: DirectoryIdentity
-        fileprivate let name: String?
         fileprivate let files: [String: String]
+    }
+
+    private struct CLIRemovalReceipt: Codable {
+        let columnID: String
+        let directory: String
+        let id: UUID
+        let files: [String: String]
+
+        func stagedName(at index: Int) -> String { ".notchlimits-removed-\(id.uuidString)-\(index)" }
+    }
+
+    private struct CLIReceiptNames {
+        let prepared: String
+        let committed: String
+
+        init(authName: String?) {
+            let base: String
+            if let authName {
+                let digest = SHA256.hash(data: Data(authName.utf8))
+                base = ".notchlimits-grok-removal-" + digest.map { String(format: "%02x", $0) }.joined()
+            } else {
+                base = ".notchlimits-kimi-removal"
+            }
+            prepared = base + ".prepared"
+            committed = base + ".committed"
+        }
     }
 
     static func isKimiCredential(_ name: String) -> Bool {
@@ -50,13 +79,26 @@ enum AccountRemoval {
         default:
             return nil
         }
-        let descriptor = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        return try withCLICredentialDirectory(directory) { descriptor, owner in
+            let names = CLIReceiptNames(authName: name)
+            try replayCLIRemoval(descriptor, names: names, authName: name)
+            let files = try cliCredentialFiles(in: directory, descriptor: descriptor, name: name)
+            guard !files.isEmpty, owner.matches(directory) else { throw Failure.busy }
+            return CLIActionLogin(columnID: account.id, source: account.source,
+                                  directory: directory, owner: owner, files: files)
+        }
+    }
+
+    private static func withCLICredentialDirectory<T>(_ directory: URL,
+                                                     _ operation: (Int32, DirectoryIdentity) throws -> T) throws -> T {
+        let descriptor = open(directory.resolvingSymlinksInPath().path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard descriptor >= 0 else { throw Failure.busy }
         defer { close(descriptor) }
-        guard let owner = DirectoryIdentity.capture(descriptor: descriptor) else { throw Failure.busy }
-        let files = try cliCredentialFiles(in: directory, descriptor: descriptor, name: name)
-        guard !files.isEmpty, owner.matches(directory) else { throw Failure.busy }
-        return CLIActionLogin(source: account.source, directory: directory, owner: owner, name: name, files: files)
+        guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else { throw Failure.busy }
+        defer { _ = flock(descriptor, LOCK_UN) }
+        guard let owner = DirectoryIdentity.capture(descriptor: descriptor), owner.matches(directory)
+        else { throw Failure.busy }
+        return try operation(descriptor, owner)
     }
 
     private static func cliCredentialFiles(in directory: URL, descriptor: Int32, name: String?) throws -> [String: String] {
@@ -78,44 +120,157 @@ enum AccountRemoval {
         var info = stat()
         guard fstatat(descriptor, name, &info, AT_SYMLINK_NOFOLLOW) == 0,
               info.st_mode & S_IFMT == S_IFREG else { return nil }
-        return "\(info.st_dev):\(info.st_ino):\(info.st_birthtimespec.tv_sec):\(info.st_birthtimespec.tv_nsec):"
-            + "\(info.st_size):\(info.st_mtimespec.tv_sec):\(info.st_mtimespec.tv_nsec)"
+        return cliIdentity(info) + ":\(info.st_size):\(info.st_mtimespec.tv_sec):\(info.st_mtimespec.tv_nsec)"
+    }
+
+    private static func cliIdentity(_ info: stat) -> String {
+        "\(info.st_dev):\(info.st_ino):\(info.st_birthtimespec.tv_sec):\(info.st_birthtimespec.tv_nsec)"
+    }
+
+    /// Discovery must replay the receipt before treating missing credentials as a logout.
+    static func recoverCLIRemoval(in directory: URL, authName: String? = nil) throws {
+        let names = CLIReceiptNames(authName: authName)
+        if DirectoryIdentity.missingPath(directory.appendingPathComponent(names.prepared)) != nil,
+           DirectoryIdentity.missingPath(directory.appendingPathComponent(names.committed)) != nil { return }
+        try withCLICredentialDirectory(directory) { descriptor, _ in
+            try replayCLIRemoval(descriptor, names: names, authName: authName)
+        }
     }
 
     private static func removeCLILogin(_ login: CLIActionLogin) throws {
         let directory = login.directory
-        let descriptor = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard descriptor >= 0 else { throw Failure.busy }
-        defer { close(descriptor) }
-        guard DirectoryIdentity.capture(descriptor: descriptor) == login.owner,
-              try cliCredentialFiles(in: directory, descriptor: descriptor, name: login.name) == login.files,
-              login.owner.matches(directory) else { throw Failure.busy }
+        let authName: String?
+        if case .grokAuth(let auth) = login.source { authName = auth.lastPathComponent }
+        else { authName = nil }
+        let names = CLIReceiptNames(authName: authName)
 
-        // Retire only the selected sign-in files. A replacement that wins a
-        // rename race is restored, and the final unlink addresses staged names.
-        var staged: [(original: String, temporary: String)] = []
-        do {
-            for (name, proof) in login.files.sorted(by: { $0.key < $1.key }) {
-                guard cliFileProof(descriptor, name) == proof else { throw Failure.busy }
-                let temporary = ".notchlimits-removed-" + UUID().uuidString
-                guard renameatx_np(descriptor, name, descriptor, temporary, UInt32(RENAME_EXCL)) == 0 else {
-                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        try withCLICredentialDirectory(directory) { descriptor, owner in
+            guard owner == login.owner else { throw Failure.busy }
+            try replayCLIRemoval(descriptor, names: names, authName: authName)
+            guard try cliCredentialFiles(in: directory, descriptor: descriptor, name: authName) == login.files,
+                  owner.matches(directory)
+            else { throw Failure.busy }
+            var info = stat()
+            guard fstat(descriptor, &info) == 0 else { throw cliPOSIXError() }
+            let receipt = CLIRemovalReceipt(columnID: login.columnID, directory: cliIdentity(info),
+                                            id: UUID(), files: login.files)
+            try saveCLIReceipt(receipt, descriptor: descriptor, name: names.prepared)
+
+            do {
+                for (index, name) in login.files.keys.sorted().enumerated() {
+                    let staged = receipt.stagedName(at: index)
+                    let proof = login.files[name]
+                    guard cliFileProof(descriptor, name) == proof, owner.matches(directory) else { throw Failure.busy }
+                    try renameCLIFile(descriptor, from: name, to: staged)
+                    guard cliFileProof(descriptor, staged) == proof else {
+                        // A newer login won the rename race. Restore it exclusively.
+                        try renameCLIFile(descriptor, from: staged, to: name)
+                        throw Failure.busy
+                    }
                 }
-                staged.append((name, temporary))
-                guard cliFileProof(descriptor, temporary) == proof else { throw Failure.busy }
+                guard owner.matches(directory) else { throw Failure.busy }
+                try renameCLIFile(descriptor, from: names.prepared, to: names.committed)
+            } catch {
+                try? finishCLIReceipt(receipt, descriptor: descriptor, name: names.prepared, restoring: true)
+                throw error
             }
-            guard login.owner.matches(directory) else { throw Failure.busy }
-        } catch {
-            for (name, temporary) in staged.reversed() {
-                _ = renameatx_np(descriptor, temporary, descriptor, name, UInt32(RENAME_EXCL))
-            }
-            throw error
+            try finishCLIReceipt(receipt, descriptor: descriptor, name: names.committed, restoring: false)
         }
-        for (_, temporary) in staged {
-            guard unlinkat(descriptor, temporary, 0) == 0 else {
-                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+
+    private static func saveCLIReceipt(_ receipt: CLIRemovalReceipt, descriptor: Int32, name: String) throws {
+        let data = try JSONEncoder().encode(receipt)
+        let temporary = name + "-" + receipt.id.uuidString
+        let file = openat(descriptor, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard file >= 0 else { throw cliPOSIXError() }
+        let handle = FileHandle(fileDescriptor: file, closeOnDealloc: true)
+        defer { _ = unlinkat(descriptor, temporary, 0) }
+        try handle.write(contentsOf: data)
+        try handle.synchronize()
+        try renameCLIFile(descriptor, from: temporary, to: name)
+    }
+
+    private static func replayCLIRemoval(_ descriptor: Int32, names: CLIReceiptNames, authName: String?) throws {
+        for (name, restoring) in [(names.prepared, true), (names.committed, false)] {
+            let file = openat(descriptor, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            if file < 0 {
+                if errno == ENOENT { continue }
+                throw cliPOSIXError()
             }
+            let handle = FileHandle(fileDescriptor: file, closeOnDealloc: true)
+            var metadata = stat()
+            var directory = stat()
+            guard fstat(file, &metadata) == 0, metadata.st_mode & S_IFMT == S_IFREG,
+                  let data = try handle.read(upToCount: 1_048_577), data.count <= 1_048_576,
+                  let receipt = try? JSONDecoder().decode(CLIRemovalReceipt.self, from: data),
+                  receipt.columnID.hasPrefix(authName == nil ? "kimi:" : "grok:"),
+                  !receipt.files.isEmpty,
+                  receipt.files.keys.allSatisfy({ original in
+                      !original.contains("/") && !original.contains("\0")
+                          && (authName.map { $0 == original } ?? isKimiCredential(original))
+                  }),
+                  fstat(descriptor, &directory) == 0, receipt.directory == cliIdentity(directory)
+            else { throw Failure.busy }
+            try finishCLIReceipt(receipt, descriptor: descriptor, name: name, restoring: restoring)
         }
+    }
+
+    private static func finishCLIReceipt(_ receipt: CLIRemovalReceipt, descriptor: Int32, name: String,
+                                         restoring: Bool) throws {
+        for (index, original) in receipt.files.keys.sorted().enumerated() {
+            let staged = receipt.stagedName(at: index)
+            var info = stat()
+            if fstatat(descriptor, staged, &info, AT_SYMLINK_NOFOLLOW) != 0 {
+                if errno == ENOENT { continue }
+                throw cliPOSIXError()
+            }
+            if restoring {
+                // A refresh may have replaced a file at the rename boundary.
+                // Restore it only if the live name still has no newer login.
+                if renameatx_np(descriptor, staged, descriptor, original, UInt32(RENAME_EXCL)) == 0 { continue }
+                guard errno == EEXIST else { throw cliPOSIXError() }
+            }
+            guard cliFileProof(descriptor, staged) == receipt.files[original] else { throw Failure.busy }
+            if unlinkat(descriptor, staged, 0) != 0, errno != ENOENT { throw cliPOSIXError() }
+        }
+        if !restoring { try recordCLIRetirement(receipt) }
+        if unlinkat(descriptor, name, 0) != 0, errno != ENOENT { throw cliPOSIXError() }
+    }
+
+    // Persist the retired ID before dropping the filesystem receipt so a new
+    // login at the same path cannot load the old account's state after restart.
+    private static func recordCLIRetirement(_ receipt: CLIRemovalReceipt) throws {
+        cliRetirementLock.lock()
+        defer { cliRetirementLock.unlock() }
+        let defaults = UserDefaults.standard
+        var pending = pendingCLIRetirements()
+        pending[receipt.columnID] = receipt.id.uuidString
+        defaults.set(pending, forKey: cliRetirementsKey)
+        guard defaults.synchronize() else { throw Failure.busy }
+    }
+
+    static func pendingCLIRetirements() -> [String: String] {
+        UserDefaults.standard.dictionary(forKey: cliRetirementsKey) as? [String: String] ?? [:]
+    }
+
+    static func acknowledgeCLIRetirements(_ retired: [String: String]) {
+        cliRetirementLock.lock()
+        defer { cliRetirementLock.unlock() }
+        var pending = pendingCLIRetirements()
+        for (column, receipt) in retired where pending[column] == receipt { pending[column] = nil }
+        let defaults = UserDefaults.standard
+        defaults.set(pending, forKey: cliRetirementsKey)
+        _ = defaults.synchronize()
+    }
+
+    private static func renameCLIFile(_ descriptor: Int32, from: String, to: String) throws {
+        guard renameatx_np(descriptor, from, descriptor, to, UInt32(RENAME_EXCL)) == 0 else {
+            throw cliPOSIXError()
+        }
+    }
+
+    private static func cliPOSIXError() -> POSIXError {
+        POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
     }
 
     struct ClaudeActionLogin {
