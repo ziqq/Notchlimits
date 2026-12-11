@@ -6,13 +6,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var store: UsageStore!
     private var panel: PanelController!
+    private var claudeProvider: Provider$Claude?
+    private var terminationPending = false
+    private var accountConfirmationPending = false
     private var hotKeys: HotKeyManager!
     private lazy var updater = UpdaterController { [weak self] in
         self?.panel.setModalSuppression($0)
     }
 
     private enum Setting: Int {
-        case telemetry, keepAwake, keepDisplayOn, loginItem
+        case telemetry, keepAwake, keepDisplayOn, loginItem, switchCLI
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -22,10 +25,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if DebugProbe.runIfRequested() { return }
 
         let useMock = ProcessInfo.processInfo.environment["NOTCHLIMITS_MOCK"] == "1"
-        let discovery: AccountDiscovery = useMock ? MockDiscovery() : RealDiscovery()
+        let discovery: AccountDiscovery = useMock ? Discovery$Mock() : Discovery$Real()
+        let claude = Provider$Claude()
+        claudeProvider = useMock ? nil : claude
         let providers: [Provider: UsageProvider] = useMock
-            ? [.claude: MockProvider(), .codex: MockProvider()]
-            : [.claude: ClaudeProvider(), .codex: CodexProvider(),
+            ? [.claude: Provider$Mock(), .codex: Provider$Mock()]
+            : [.claude: claude, .codex: Provider$Codex(),
                .kimi: KimiProvider(), .grok: GrokProvider()]
 
         store = UsageStore(providers: providers, discovery: discovery)
@@ -65,6 +70,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Открытие панели с клавиатуры. Carbon-хоткей не требует Accessibility.
         hotKeys = HotKeyManager { [weak self] in self?.panel.toggle() }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !terminationPending else { return .terminateLater }
+        terminationPending = true
+        Task {
+            async let claudeReady = claudeProvider?.prepareForTermination() ?? true
+            async let codexReady = Renewal$Codex.shared.prepareForTermination()
+            let results = await (claudeReady, codexReady)
+            let ready = results.0 && results.1
+            if !ready {
+                await claudeProvider?.cancelTermination()
+                await Renewal$Codex.shared.cancelTermination()
+                let alert = NSAlert()
+                alert.messageText = L.t("error.pendingCredentials")
+                alert.informativeText = L.t("error.keychainWrite")
+                alert.addButton(withTitle: L.t("common.ok"))
+                runModalAbovePanel(alert)
+            }
+            terminationPending = false
+            sender.reply(toApplicationShouldTerminate: ready)
+        }
+        return .terminateLater
     }
 
     // MARK: - Контекстное меню
@@ -125,7 +153,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // но удалить надо уметь.
         let removeItem = NSMenuItem(title: L.t("menu.removeColumn"), action: nil, keyEquivalent: "")
         let removeSubmenu = NSMenu()
-        let allColumns = store.columns.filter { $0.provider == .claude || $0.provider == .codex }
+        removeSubmenu.autoenablesItems = false
+        let allColumns = store.columns
         let orphans = orphanProfiles()
         if allColumns.isEmpty && orphans.isEmpty {
             let empty = NSMenuItem(title: L.t("menu.noColumns"), action: nil, keyEquivalent: "")
@@ -135,6 +164,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             for column in allColumns {
                 let entry = item(column.header, #selector(removeColumn(_:)))
                 entry.representedObject = column.id
+                entry.isEnabled = store.account(for: column.id) != nil
                 removeSubmenu.addItem(entry)
             }
             if !orphans.isEmpty {
@@ -179,6 +209,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         addKeepAwakeItems(to: menu)
         menu.addItem(settingItem(L.t("menu.loginItem"), .loginItem,
                           state: LoginItem.isEnabled ? .on : .off))
+        let switchCLI = settingItem(L.t("menu.switchCLI"), .switchCLI,
+                                    state: CLISelection$Claude.isEnabled ? .on : .off)
+        switchCLI.toolTip = L.t("menu.switchCLI.help")
+        switchCLI.view?.toolTip = switchCLI.toolTip
+        menu.addItem(switchCLI)
         menu.addItem(.separator())
 
         let hotKeyItem = NSMenuItem(title: L.t("menu.hotKey", hotKeys.displayName),
@@ -231,11 +266,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                    addSelector: Selector) -> NSMenuItem {
         let root = NSMenuItem(title: title, action: nil, keyEquivalent: "")
         let submenu = NSMenu()
+        submenu.autoenablesItems = false
         let columns = store.columns.filter { $0.provider == provider }
         for column in columns {
             let entry = item(column.displayName, #selector(switchAppAccount(_:)),
                              state: column.isActive ? .on : .off)
             entry.representedObject = column.id
+            entry.isEnabled = store.account(for: column.id) != nil
             submenu.addItem(entry)
         }
         if !columns.isEmpty { submenu.addItem(.separator()) }
@@ -261,6 +298,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .loginItem:
             toggleLoginItem()
             enabled = LoginItem.isEnabled
+        case .switchCLI:
+            CLISelection$Claude.isEnabled.toggle()
+            enabled = CLISelection$Claude.isEnabled
         case nil:
             return
         }
@@ -320,17 +360,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         })
         var result: [(label: String, url: URL)] = []
         for dir in ProfileDirectories.codexProfiles()
-            where !codexIds.contains(CodexAuthSwap.profileColumnID(dir.lastPathComponent)) {
+            where !ProfileDirectories.containsNativeHome(dir)
+                && !AuthSwap$Codex.containsPrimaryBackup(dir)
+                && !codexIds.contains(AuthSwap$Codex.profileColumnID(dir.lastPathComponent)) {
             result.append(("CODEX · \(dir.lastPathComponent)", dir))
         }
-        for dir in ProfileDirectories.claudeProfiles() where !claudeDirs.contains(dir.path) {
+        for dir in ProfileDirectories.claudeProfiles()
+            where !ProfileDirectories.containsNativeHome(dir) && !claudeDirs.contains(dir.path) {
             result.append(("CLAUDE · \(dir.lastPathComponent)", dir))
         }
         return result
     }
 
     @objc private func removeOrphanProfile(_ sender: NSMenuItem) {
-        guard let path = sender.representedObject as? String else { return }
+        guard !accountConfirmationPending, let path = sender.representedObject as? String else { return }
+        accountConfirmationPending = true
+        defer { accountConfirmationPending = false }
         let url = URL(fileURLWithPath: path)
 
         let alert = NSAlert()
@@ -344,35 +389,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         cancelButton.keyEquivalent = "\r"
         guard runModalAbovePanel(alert) == .alertFirstButtonReturn else { return }
 
-        do {
-            try FileManager.default.removeItem(at: url)
-            store.rediscover(force: true)
-        } catch {
-            errorAlert(L.t("remove.failed.title"), error)
+        if url.path.hasPrefix(ProfileDirectories.codexRoot.path + "/") {
+            AccountRemoval.remove(DiscoveredAccount(
+                id: AuthSwap$Codex.profileColumnID(url.lastPathComponent), provider: .codex,
+                profileName: url.lastPathComponent, source: .codexHome(url)), requireIncomplete: true) { result in
+                switch result {
+                case .success: self.store.rediscover(force: true)
+                case .failure(let error): self.errorAlert(L.t("remove.failed.title"), error)
+                }
+            }
+        } else {
+            AccountRemoval.removeIncompleteClaudeProfile(at: url) { result in
+                if case .failure(let error) = result { self.errorAlert(L.t("remove.failed.title"), error) }
+                self.store.rediscover(force: true)
+            }
         }
     }
 
     @objc private func removeColumn(_ sender: NSMenuItem) {
-        guard let id = sender.representedObject as? String,
+        guard !accountConfirmationPending, let id = sender.representedObject as? String,
+              let account = store.account(for: id),
               let column = store.columns.first(where: { $0.id == id }) else { return }
+        accountConfirmationPending = true
+        let store: UsageStore = self.store
+        store.prepareRemoval(for: account) { [weak self] in
+            DesktopApp.performAccountOperation({
+                let selectedLogin = AuthSwap$Codex.actionLogin(for: account)
+                if case .unavailable? = selectedLogin { throw AccountRemoval.Failure.busy }
+                return (selectedLogin, AccountRemoval.claudeActionLogin(for: account), try AccountRemoval.cliActionLogin(for: account))
+            }) { [weak self] result in
+                defer {
+                    store.finishRemovalPreparation(for: account)
+                    self?.accountConfirmationPending = false
+                }
+                guard let self else { return }
+                let selected: (codex: AuthSwap$Codex.ActionLogin?, claude: AccountRemoval.ClaudeActionLogin?, cli: AccountRemoval.CLIActionLogin?)
+                do { selected = try result.get() } catch {
+                    self.errorAlert(L.t("remove.failed.title"), error)
+                    return
+                }
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = L.t("remove.title", column.header)
+                alert.informativeText = L.t("remove.body")
+                let deleteButton = alert.addButton(withTitle: L.t("remove.delete"))
+                let cancelButton = alert.addButton(withTitle: L.t("common.cancel"))
+                deleteButton.hasDestructiveAction = true
+                // Отмена — действие по умолчанию (Enter), чтобы не удалить случайно.
+                deleteButton.keyEquivalent = ""
+                cancelButton.keyEquivalent = "\r"
+                guard self.runModalAbovePanel(alert) == .alertFirstButtonReturn else { return }
 
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = L.t("remove.title", column.header)
-        alert.informativeText = L.t("remove.body")
-        let deleteButton = alert.addButton(withTitle: L.t("remove.delete"))
-        let cancelButton = alert.addButton(withTitle: L.t("common.cancel"))
-        deleteButton.hasDestructiveAction = true
-        // Отмена — действие по умолчанию (Enter), чтобы не удалить случайно.
-        deleteButton.keyEquivalent = ""
-        cancelButton.keyEquivalent = "\r"
-
-        guard runModalAbovePanel(alert) == .alertFirstButtonReturn else { return }
-
-        do {
-            try store.removeAccount(id: id)
-        } catch {
-            errorAlert(L.t("remove.failed.title"), error)
+                store.removeAccount(account, expectedLogin: selected.codex, expectedClaudeLogin: selected.claude,
+                                    expectedCLILogin: selected.cli) { result in
+                    if case .failure(let error) = result { self.errorAlert(L.t("remove.failed.title"), error) }
+                }
+            }
         }
     }
 
@@ -420,27 +492,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Аккаунт десктоп-приложения (Claude / Codex)
 
     @objc private func switchAppAccount(_ sender: NSMenuItem) {
-        guard let id = sender.representedObject as? String,
+        guard !accountConfirmationPending, let id = sender.representedObject as? String,
               let account = store.account(for: id),
               let column = store.columns.first(where: { $0.id == id }),
               let switcher = appAccountSwitcher(for: account.provider) else { return }
-        let confirm = NSAlert()
-        confirm.messageText = L.t("appswitch.confirm.title")
-        confirm.informativeText = L.t("appswitch.confirm.body", switcher.appName, column.displayName)
-        confirm.alertStyle = .warning
-        let doButton = confirm.addButton(withTitle: L.t("appswitch.confirm.do"))
-        let cancel = confirm.addButton(withTitle: L.t("common.cancel"))
-        doButton.keyEquivalent = ""
-        cancel.keyEquivalent = "\r"
-        guard runModalAbovePanel(confirm) == .alertFirstButtonReturn else { return }
-        // Подсветку двигаем, только когда приложение реально открылось под
-        // новым аккаунтом, а не в момент клика.
-        switcher.switchTo(account) { [weak self] result in
+        accountConfirmationPending = true
+        DesktopApp.performAccountOperation({ switcher.captureSelection(account) }) { [weak self] _ in
             guard let self else { return }
-            if case .failure(let error) = result {
-                self.errorAlert(L.t("appswitch.error.title"), error)
+            defer { self.accountConfirmationPending = false }
+            let confirm = NSAlert()
+            confirm.messageText = L.t("appswitch.confirm.title")
+            confirm.informativeText = L.t("appswitch.confirm.body", switcher.appName, column.displayName)
+            confirm.alertStyle = .warning
+            let doButton = confirm.addButton(withTitle: L.t("appswitch.confirm.do"))
+            let cancel = confirm.addButton(withTitle: L.t("common.cancel"))
+            doButton.keyEquivalent = ""
+            cancel.keyEquivalent = "\r"
+            guard self.runModalAbovePanel(confirm) == .alertFirstButtonReturn else { return }
+            // Подсветку двигаем, только когда приложение реально открылось под
+            // новым аккаунтом, а не в момент клика.
+            switcher.switchTo(account) { [weak self] result in
+                guard let self else { return }
+                if case .failure(let error) = result {
+                    self.errorAlert(L.t("appswitch.error.title"), error)
+                }
+                self.store.rediscover(force: true)
             }
-            self.store.rediscover(force: true)
         }
     }
 
