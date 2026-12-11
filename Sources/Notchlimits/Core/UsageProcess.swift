@@ -8,11 +8,13 @@ final class UsageProcess {
     private let process = Process()
     private let input = Pipe()
     private let output = Pipe()
+    private let diagnostics: Pipe?
     private let exited = DispatchSemaphore(value: 0)
     private let directory: URL
     private var pending = Data()
 
-    init(binary: URL, arguments: [String], environment: [String: String]) throws {
+    init(binary: URL, arguments: [String], environment: [String: String], captureStandardError: Bool = false) throws {
+        diagnostics = captureStandardError ? Pipe() : nil
         directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("notchlimits-usage-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
@@ -23,7 +25,7 @@ final class UsageProcess {
         process.currentDirectoryURL = directory
         process.standardInput = input
         process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
+        process.standardError = diagnostics ?? FileHandle.nullDevice
         process.terminationHandler = { [exited] _ in exited.signal() }
         _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
         do {
@@ -61,17 +63,50 @@ final class UsageProcess {
                 return line
             }
             guard pending.count < 1_048_576 else { throw Failure.invalidOutput }
-            let remaining = deadline.uptimeNanoseconds - min(deadline.uptimeNanoseconds,
-                                                             DispatchTime.now().uptimeNanoseconds)
-            var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-            let result = poll(&descriptor, 1, Int32((remaining + 999_999) / 1_000_000))
-            if result == 0 { throw Failure.timeout }
-            if result < 0, errno == EINTR { continue }
-            guard result > 0 else { throw Failure.closed }
+            var descriptors = [pollfd(fd: fd, events: Int16(POLLIN), revents: 0)]
+            try Self.waitForOutput(&descriptors, until: deadline)
             let data = output.fileHandleForReading.availableData
             guard !data.isEmpty else { throw Failure.closed }
             pending.append(data)
         }
         throw Failure.timeout
+    }
+
+    /// Drain both streams of a one-shot command without mixing diagnostics into JSON.
+    func completedOutput(until deadline: DispatchTime) throws -> (status: Int32, stdout: Data, stderr: Data) {
+        try input.fileHandleForWriting.close()
+        let streams = [output.fileHandleForReading] + (diagnostics.map { [$0.fileHandleForReading] } ?? [])
+        var descriptors = streams.map { pollfd(fd: $0.fileDescriptor, events: Int16(POLLIN), revents: 0) }
+        var data = streams.map { _ in Data() }
+        while descriptors.contains(where: { $0.fd >= 0 }) {
+            try Self.waitForOutput(&descriptors, until: deadline)
+            for index in descriptors.indices where descriptors[index].revents != 0 {
+                let chunk = streams[index].availableData
+                if chunk.isEmpty {
+                    descriptors[index].fd = -1
+                } else {
+                    data[index].append(chunk)
+                    guard data[index].count <= 1_048_576 else { throw Failure.invalidOutput }
+                }
+            }
+        }
+        if process.isRunning, exited.wait(timeout: deadline) == .timedOut, process.isRunning {
+            throw Failure.timeout
+        }
+        return (process.terminationStatus, data[0], data.count > 1 ? data[1] : Data())
+    }
+
+    private static func waitForOutput(_ descriptors: inout [pollfd], until deadline: DispatchTime) throws {
+        while true {
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard now < deadline.uptimeNanoseconds else { throw Failure.timeout }
+            let remaining = deadline.uptimeNanoseconds - now
+            let result = descriptors.withUnsafeMutableBufferPointer {
+                poll($0.baseAddress, nfds_t($0.count), Int32((remaining + 999_999) / 1_000_000))
+            }
+            if result > 0 { return }
+            if result == 0 { throw Failure.timeout }
+            if errno != EINTR { throw Failure.closed }
+        }
     }
 }
