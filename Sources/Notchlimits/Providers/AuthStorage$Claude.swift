@@ -398,9 +398,11 @@ enum AuthStorage$Claude {
     struct DesktopLoginProof: Codable, Equatable {
         let directory: String?
         let login: Data?
+        /// Exact readable record without a usable OAuth token.
         let stub: Data?
         var opaqueKeychain: RemovalKeychainProof?
         var refreshGrant: Data?
+        var clearedFileLogin: Bool?
 
         var hasCredential: Bool { login != nil || stub != nil || opaqueKeychain != nil }
 
@@ -491,13 +493,18 @@ enum AuthStorage$Claude {
                 return DesktopLoginProof(directory: directoryProof, login: nil, stub: nil, opaqueKeychain: opaque)
             }
             let backend = item.backend == .keychain ? "keychain" : "file"
-            if isNoLogin(json) {
-                guard let data = try? JSONSerialization.data(withJSONObject: json, options: .sortedKeys) else { return nil }
+            guard let login = parse(json) else {
+                // Native invalid_grant clears the tokens but leaves the login
+                // visible. Prove the exact record for removal and recovery.
+                let stub = isNoLogin(json)
+                let oauth = json["claudeAiOauth"] as? [String: Any]
+                guard stub || oauth?["accessToken"] as? String == "",
+                      let data = try? JSONSerialization.data(withJSONObject: json, options: .sortedKeys) else { return nil }
                 return DesktopLoginProof(directory: directoryProof, login: nil,
-                                         stub: Data(SHA256.hash(data: Data(backend.utf8) + data)))
+                                         stub: Data(SHA256.hash(data: Data(backend.utf8) + data)),
+                                         clearedFileLogin: !stub && item.backend == .file ? true : nil)
             }
-            guard let login = parse(json),
-                  let tokens = try? JSONEncoder().encode([backend, login.accessToken, login.refreshToken]) else { return nil }
+            guard let tokens = try? JSONEncoder().encode([backend, login.accessToken, login.refreshToken]) else { return nil }
             let grant = login.refreshToken.flatMap { try? JSONEncoder().encode([backend, $0]) }
             return DesktopLoginProof(directory: directoryProof, login: Data(SHA256.hash(data: tokens)), stub: nil,
                                      refreshGrant: grant.map { Data(SHA256.hash(data: $0)) })

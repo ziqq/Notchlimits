@@ -70,10 +70,11 @@ enum Lifecycle$Authentication {
             case "usage-recovery-scan": try incompleteRecoveryDiscovery()
             case "usage-panel-swap-busy": try await openPanelDuringCodexRead()
             case "usage-unavailable-reauth": try await hideUnavailableRelogin()
+            case "usage-unavailable-failure": try await hideUnavailableRelogin(warm: true)
             case "usage-unavailable-backoff": try await preserveUsageBackoff()
             case "usage-claude-inventory-outage": try await preserveManagedClaudeUsage()
             case "usage-cli-file-outage": try preserveCLIUsage()
-            case "remove-cli-during-poll": try await removeCLILoginDuringPoll(cancel: parts[1] == "cancel")
+            case "remove-cli-during-poll": try await removeCLILoginDuringPoll(mode: parts[1], kimi: parts[2] == "kimi")
             case "cli-removal-replay": try replayCLIRemoval(phase: parts[1])
             case "cli-removal-symlink": try removeSymlinkedCLILogin(kimi: parts[1] == "kimi")
             case "remove-cli-login": try removeCLILogin(kimi: parts[1] == "kimi")
@@ -558,24 +559,52 @@ enum Lifecycle$Authentication {
     }
 
     @MainActor
-    private static func hideUnavailableRelogin() async throws {
+    private static func hideUnavailableRelogin(warm: Bool = false) async throws {
         Fixture.keychainExists = false
         Fixture.manualPollingTimer = true
         let id = "codex:expired"
         let home = ProfileDirectories.codexRoot.appendingPathComponent("expired")
         try login(home, account: "expired", mode: "keyring")
-        let store = UsageStore(providers: [.codex: ExpiredUsage()], discovery: Discovery$Real())
+        let provider: UsageProvider = warm ? Provider$Codex() : ExpiredUsage()
+        let problem: ColumnStatus = warm ? .failed(L.t("error.http", 503)) : .reauth("Sign in again")
+        let store = UsageStore(providers: [.codex: provider], discovery: Discovery$Real())
         store.start()
-        for _ in 0..<400 {
-            if case .reauth = try currentUsageColumn(store, id: id).status { break }
-            try await Task.sleep(nanoseconds: 5_000_000)
+        func waitForProblem(_ message: String) async throws {
+            for _ in 0..<400 {
+                if try currentUsageColumn(store, id: id).status == problem { return }
+                try await Task.sleep(nanoseconds: 5_000_000)
+            }
+            throw Failure(description: message)
         }
-        try expect(try currentUsageColumn(store, id: id).status == .reauth("Sign in again"),
-                   "The initial poll did not display re-login")
-        Fixture.denyCodexMetadata = true
+        if warm {
+            try await waitForUsage(store, id: id, value: 12)
+            Fixture.usageStatus = 503
+            store.refreshAll()
+        }
+        try await waitForProblem("The initial poll did not display the expected error")
+        guard let tick = Fixture.pollingTick else { throw Failure(description: "Missing scheduler tick") }
+        Fixture.denyCodexMetadata = !warm
+        Fixture.denyCodexRead = warm
         store.rediscover(force: true)
-        try expect(try currentUsageColumn(store, id: id).status == .unavailable && store.account(for: id) == nil,
-                   "Temporary unavailability left the old re-login action visible")
+        try expect(try currentUsageColumn(store, id: id).status == .unavailable,
+                   "Temporary unavailability left the old error visible")
+        if warm {
+            // Metadata still lists the account, but the usage owner is unreadable.
+            let reads = Fixture.codexSecretReads
+            tick()
+            try await Task.sleep(nanoseconds: 50_000_000)
+            try expect(Fixture.codexSecretReads == reads, "The recheck ran before the owner was readable")
+        }
+        Fixture.denyCodexRead = false
+        Fixture.denyCodexMetadata = false
+        store.rediscover(force: true)
+        tick()
+        // A fresh cache and the previous poll deadline must not hide the error.
+        try await waitForProblem("The recovered profile did not recheck the error promptly")
+        if warm {
+            try expect(try currentUsageColumn(store, id: id).fromCache && Fixture.usageCalls == 3,
+                       "Recovery did not preserve cached data or ran more than one recheck")
+        }
     }
 
     @MainActor
@@ -793,7 +822,7 @@ enum Lifecycle$Authentication {
         let manager = Foundation.FileManager.default
         let home = ProfileDirectories.home
         let link = home.appendingPathComponent(kimi ? ".kimi-code/credentials" : ".grok")
-        let originalDirectory = home.appendingPathComponent("original-storage")
+        let originalDirectory = home.appendingPathComponent(kimi ? "original-storage" : ".grok-profiles/alias")
         let replacementDirectory = home.appendingPathComponent("replacement-storage")
         let name = kimi ? "kimi-code.json" : "auth.json"
         let original = originalDirectory.appendingPathComponent(name)
@@ -851,13 +880,24 @@ enum Lifecycle$Authentication {
     }
 
     @MainActor
-    private static func removeCLILoginDuringPoll(cancel: Bool) async throws {
+    private static func removeCLILoginDuringPoll(mode: String, kimi: Bool) async throws {
         Fixture.keychainExists = false
         let manager = Foundation.FileManager.default
-        let provider: Provider = cancel ? .grok : .kimi
-        let path = cancel ? ".grok/auth.json" : ".kimi-code/credentials/kimi-code.json"
-        let credential = ProfileDirectories.home.appendingPathComponent(path)
-        try manager.createDirectory(at: credential.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let provider: Provider = kimi ? .kimi : .grok
+        let path = kimi ? ".kimi-code/credentials/kimi-code.json" : ".grok/auth.json"
+        let home = ProfileDirectories.home
+        let credential = home.appendingPathComponent(path)
+        let directory = credential.deletingLastPathComponent()
+        let original = home.appendingPathComponent("original-storage")
+        let replacement = home.appendingPathComponent("replacement-storage")
+        try manager.createDirectory(at: directory.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if mode == "retarget" {
+            try manager.createDirectory(at: original, withIntermediateDirectories: true)
+            try manager.createDirectory(at: replacement, withIntermediateDirectories: true)
+            try manager.createSymbolicLink(at: directory, withDestinationURL: original)
+        } else {
+            try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
         let previous = Data("{}".utf8)
         let refreshed = Data("{\"refreshed\": true}".utf8)
         try previous.write(to: credential)
@@ -886,22 +926,47 @@ enum Lifecycle$Authentication {
         store.rediscover(force: true)
 
         let menu = RegressionProfileMenu(store: store)
-        if cancel { menu.confirmationResponse = .alertSecondButtonReturn }
+        if mode == "cancel" { menu.confirmationResponse = .alertSecondButtonReturn }
+        var showedConfirmation = false
         var confirmedAfterRefresh = false
         menu.beforeConfirmation = {
+            showedConfirmation = true
             confirmedAfterRefresh = (try? Data(contentsOf: credential)) == refreshed
             store.refreshAll()
         }
         menu.remove(column: account.id)
         try expect(menu.accountConfirmationPending && menu.failure == nil,
                    "Removal did not wait for the active CLI process")
+        if mode == "replace" {
+            try manager.moveItem(at: directory, to: original)
+            try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+        } else if mode == "retarget" {
+            try manager.removeItem(at: directory)
+            try manager.createSymbolicLink(at: directory, withDestinationURL: replacement)
+        }
         try refreshed.write(to: credential, options: .atomic)
         poller.finishFirstPoll()
         try await waitFor("The CLI removal dialog did not finish") { !menu.accountConfirmationPending }
+        if mode == "replace" || mode == "retarget" {
+            try expect(menu.failure != nil && !showedConfirmation, "Removal accepted a replacement CLI directory")
+            try expect(try Data(contentsOf: credential) == refreshed
+                       && Data(contentsOf: original.appendingPathComponent(credential.lastPathComponent)) == previous,
+                       "Removal changed the original or replacement CLI login")
+
+            store.rediscover(force: true)
+            menu.failure = nil
+            menu.beforeConfirmation = {}
+            menu.remove(column: account.id)
+            try await waitFor("The replacement CLI removal dialog did not finish") { !menu.accountConfirmationPending }
+            let preserved = try Data(contentsOf: original.appendingPathComponent(credential.lastPathComponent))
+            try expect(menu.failure == nil && !manager.fileExists(atPath: credential.path) && preserved == previous,
+                       "A fresh selection could not remove the replacement independently")
+            return
+        }
         try expect(confirmedAfterRefresh && menu.failure == nil,
                    "Removal did not capture the CLI credentials after the poll drained")
 
-        if cancel {
+        if mode == "cancel" {
             try expect(try Data(contentsOf: credential) == refreshed, "Cancellation removed CLI credentials")
             store.refreshAll()
             try await waitFor("Cancel left subsequent CLI polls paused") { poller.fetchCount == 2 }

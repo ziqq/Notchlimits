@@ -50,6 +50,7 @@ final class UsageStore: ObservableObject {
         var inFlight: Bool = false
         var loginID: UUID?
         var lastSuccessfulPoll: Date?
+        var recheckAfterUnavailable = false
     }
 
     init(providers: [Provider: UsageProvider], discovery: AccountDiscovery) {
@@ -120,8 +121,7 @@ final class UsageStore: ObservableObject {
         var next: [AccountColumn] = []
         for (index, account) in found.enumerated() {
             if unavailable.contains(account.id), var column = columns.first(where: { $0.id == account.id }) {
-                Self.clearUsage(&column)
-                column.status = .unavailable
+                markUnavailable(&column)
                 column.isActive = false
                 next.append(column)
                 continue
@@ -135,6 +135,7 @@ final class UsageStore: ObservableObject {
                     || $0.claudePrimaryOwner != account.claudePrimaryOwner
                     || $0.codexHomeOwner != account.codexHomeOwner
                     || $0.codexHomeMissingPath != account.codexHomeMissingPath
+                    || $0.cliCredentialOwner != account.cliCredentialOwner
                     // A normal switch changes the active column. A recovery
                     // relocation without that change replaces its usage source.
                     || (routeChanged && $0.isActive == account.isActive)
@@ -175,9 +176,13 @@ final class UsageStore: ObservableObject {
                                                       nextDue: now.addingTimeInterval(Double(index) * Schedule.stagger),
                                                       loginID: nil)
                     case nil:
-                        Self.clearUsage(&existing)
-                        existing.status = .unavailable
+                        markUnavailable(&existing)
                     }
+                }
+                if wasUnavailable, existing.status != .unavailable,
+                   runtime[account.id]?.recheckAfterUnavailable == true {
+                    runtime[account.id]?.recheckAfterUnavailable = false
+                    if runtime[account.id]?.backoffStep == 0 { runtime[account.id]?.nextDue = now }
                 }
                 existing.isActive = account.isActive
                 next.append(existing)
@@ -420,6 +425,18 @@ final class UsageStore: ObservableObject {
         column.fromCache = false
     }
 
+    private func markUnavailable(_ column: inout AccountColumn) {
+        // Recheck the error promptly when the owner becomes readable again.
+        switch column.status {
+        case .reauth, .failed:
+            runtime[column.id]?.recheckAfterUnavailable = true
+        default:
+            break
+        }
+        Self.clearUsage(&column)
+        column.status = .unavailable
+    }
+
     private func hideUsage(_ id: String) {
         guard let index = columns.firstIndex(where: { $0.id == id }), columns[index].updatedAt != nil else { return }
         Self.clearUsage(&columns[index])
@@ -570,6 +587,7 @@ final class UsageStore: ObservableObject {
             return
         }
 
+        state.recheckAfterUnavailable = false
         runtime[id] = state
     }
 }

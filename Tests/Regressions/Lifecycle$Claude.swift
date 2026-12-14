@@ -187,7 +187,7 @@ enum Lifecycle$Claude {
             case "desktop-cleanup-replay":
                 try await desktopCleanupReplay()
             case "desktop-rollback-cut":
-                try desktopRollbackCut(selected: args[1] != "restored")
+                try desktopRollbackCut(selected: args[1] != "restored", cleared: args[1] == "cleared")
             case "desktop-rollback-replay":
                 try desktopRollbackReplay(mode: args[1])
             case "shared-primary-cut":
@@ -199,7 +199,7 @@ enum Lifecycle$Claude {
             case "native-primary-replay":
                 try nativePrimaryReplay(phase: args[1])
             case "remove-confirmed":
-                try removeConfirmed(backend: args[1], phase: args[2])
+                try removeConfirmed(backend: args[1], phase: args[2], clearedSelection: args.count > 3 ? args[3] : nil)
             case "remove-confirmed-fallback":
                 try removeConfirmedFallback(primary: args[1] == "primary", phase: args[2])
             case "dotdir":
@@ -231,8 +231,12 @@ enum Lifecycle$Claude {
         }
     }
 
+    private static let clearedClaudeLogin: [String: Any] = [
+        "claudeAiOauth": ["accessToken": "", "refreshToken": "", "expiresAt": 0] as [String: Any]
+    ]
+
     @MainActor
-    private static func removeConfirmed(backend: String, phase: String) throws {
+    private static func removeConfirmed(backend: String, phase: String, clearedSelection: String?) throws {
         Fixture.claudeEntries = [:]
         let service: String
         let directory: URL
@@ -248,6 +252,16 @@ enum Lifecycle$Claude {
             }
             service = namespace
             directory = home
+            if let clearedSelection {
+                CLISelection$Claude.isEnabled = clearedSelection == "selected"
+                if CLISelection$Claude.isEnabled { try switchTo(account) }
+                if backend == "file" {
+                    try JSONSerialization.data(withJSONObject: clearedClaudeLogin)
+                        .write(to: directory.appendingPathComponent(".credentials.json"), options: .atomic)
+                } else {
+                    Fixture.claudeEntries?[service] = clearedClaudeLogin
+                }
+            }
         }
         let id = "claude:" + service
         let store = UsageStore(providers: [:], discovery: Discovery$Real())
@@ -278,6 +292,12 @@ enum Lifecycle$Claude {
             try expect(menu.failure != nil && login == "synthetic-new-owner", "The previous confirmation retired the new login")
         } else {
             try expect(menu.failure == nil && login == nil, "The unchanged login did not remove successfully")
+            try expect(!Foundation.FileManager.default.fileExists(atPath: directory.appendingPathComponent(".credentials.json").path)
+                       && Fixture.claudeEntries?[service] == nil && store.account(for: id) == nil,
+                       "Removal left the cleared credential or its column")
+            if clearedSelection == "selected" {
+                try expect(DirectoryIdentity.missingPath(cliPointer) != nil, "Removal kept the retired CLI selection")
+            }
         }
     }
 
@@ -766,7 +786,7 @@ enum Lifecycle$Claude {
     }
 
     @MainActor
-    private static func desktopRollbackCut(selected: Bool) throws {
+    private static func desktopRollbackCut(selected: Bool, cleared: Bool) throws {
         Fixture.claudeEntries = [:]
         try switchTo(profile(file: true, name: "previous").0)
         CLISelection$Claude.isEnabled = selected
@@ -775,6 +795,10 @@ enum Lifecycle$Claude {
         try Data("previous Desktop session".utf8).write(to: desktopDirectory().appendingPathComponent("session"))
         Fixture.beforeCredentialDelete = {
             try! Foundation.FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+        if cleared {
+            try JSONSerialization.data(withJSONObject: clearedClaudeLogin, options: .sortedKeys)
+                .write(to: directory.appendingPathComponent(".credentials.json"), options: .atomic)
         }
         Fixture.denyKeychainDelete = true
         ClaudeLifecycleSignals.cutAfterCredentialRollback = true
@@ -787,9 +811,15 @@ enum Lifecycle$Claude {
         Fixture.claudeEntries = [:]
         let directory = ProfileDirectories.claudeRoot.appendingPathComponent(retiringProfileName)
         let service = AuthStorage$Claude.profileService(forConfigPath: directory.path)
-        try expect(AuthStorage$Claude.credentials(service: service, interactive: false, verifyingOwner: true)?.accessToken
-                   == "synthetic-" + retiringProfileName,
-                   "The child did not restore the original credential before it stopped")
+        if mode == "cleared" {
+            let restored = try Data(contentsOf: directory.appendingPathComponent(".credentials.json"))
+            try expect(try restored == JSONSerialization.data(withJSONObject: clearedClaudeLogin, options: .sortedKeys),
+                       "The child did not restore the cleared credential before it stopped")
+        } else {
+            try expect(AuthStorage$Claude.credentials(service: service, interactive: false, verifyingOwner: true)?.accessToken
+                       == "synthetic-" + retiringProfileName,
+                       "The child did not restore the original credential before it stopped")
+        }
         if mode == "restored" {
             try desktopRetirementReplay(deleted: false)
             return

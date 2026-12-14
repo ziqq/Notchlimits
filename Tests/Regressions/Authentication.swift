@@ -1162,6 +1162,12 @@ enum Authentication {
             case "audit-copied-lifecycle-native-retry": try await auditCopiedGrantLifecycle("native-retry")
             case "audit-copied-lifecycle-metadata-copy": try await auditCopiedGrantLifecycle("metadata-copy")
             case "audit-copied-lifecycle-unavailable-copy": try await auditCopiedGrantLifecycle("unavailable-copy")
+            case let scenario where scenario.hasPrefix("codex-shared-primary-routing:"):
+                try codexSharedPrimaryRouting(change: String(scenario.dropFirst("codex-shared-primary-routing:".count)))
+            case "codex-shared-primary-routing-restart": try codexSharedPrimaryRoutingRestart()
+            case let scenario where scenario.hasPrefix("codex-opaque-observed-primary:"):
+                let parts = scenario.split(separator: ":")
+                try await codexOpaqueObservedPrimary(mode: String(parts[1]), denyDeletion: parts[2] == "deny")
             case "audit-copied-primary-switch": try await auditCopiedPrimaryCycle(switchCopy: true)
             case "audit-copied-primary-renew": try await auditCopiedPrimaryCycle(switchCopy: false)
             case "audit-copied-primary-restart-switch": try await auditCopiedPrimaryCycle(switchCopy: true, restart: true)
@@ -10398,6 +10404,153 @@ enum Authentication {
                    "Synchronizing a session changed its copy's routing or metadata")
         try expect(Fixture.refreshCalls == 1, "Durability retry submitted the original grant again")
     }
+    @MainActor
+    private static func codexSharedPrimaryRouting(change: String) throws {
+        let base = AuthSwap$Codex.baseHome
+        let profile = ProfileDirectories.codexRoot.appendingPathComponent("routed-copy")
+        let profileID = AuthSwap$Codex.profileColumnID(profile.lastPathComponent)
+        let legacy = change == "legacy"
+        let selectedAccount = legacy ? "personal" : "team"
+        let selectedMetadata = legacy ? "personal-settings" : "team-settings"
+        let identity = Data("{\"iss\":\"https://issuer.example.invalid\",\"sub\":\"synthetic-user\"}".utf8)
+            .base64EncodedString().replacingOccurrences(of: "=", with: "")
+        func login(_ home: URL, account: String, mode: String, metadata: String) throws {
+            try Fixture.codexMode(home, mode)
+            let data = try JSONSerialization.data(withJSONObject: [
+                "auth_mode": "chatgpt", "local_metadata": metadata,
+                "tokens": [
+                    "account_id": account, "access_token": Fixture.accessToken(expiresAt: 1),
+                    "id_token": "synthetic.\(identity).signature", "refresh_token": "shared-refresh"
+                ]
+            ])
+            try AuthStorage$Codex(home: home).save(data)
+        }
+        try login(base, account: "personal", mode: "file", metadata: "personal-settings")
+        try login(profile, account: selectedAccount, mode: "keyring", metadata: selectedMetadata)
+        try AuthSwap$Codex.activate(columnID: profileID, home: profile)
+        let rotated = change != "steady"
+        if rotated { try writeNativeCodexGrant(base, grant: "native-copy-rotation") }
+        if change == "retry" || legacy {
+            Fixture.denyCodexWriteAccount = Fixture.codexKey(profile)
+            var failed = false
+            do { try AuthSwap$Codex.restoreDefault() } catch { failed = true }
+            Fixture.denyCodexWriteAccount = nil
+            try expect(failed && AuthSwap$Codex.activeColumnID == profileID,
+                       "A refused selected-profile write did not leave its recovery in progress")
+            if legacy {
+                let key = "codexAppSourceAuth"
+                guard let journal = UserDefaults.standard.stringArray(forKey: key),
+                      journal.count == 3 || journal.count == 4 && journal[2] == journal[3] else {
+                    throw Failure(description: "Failed to model the original copyback journal")
+                }
+                UserDefaults.standard.set(Array(journal.prefix(3)), forKey: key)
+            }
+            let backup = AuthSwap$Codex.stashHome
+            try expect(Provider$Codex.readAuth(codexHome: backup)?.accountID == "personal"
+                       && Renewal$Codex.refreshToken(backup.appendingPathComponent("auth.json")) == "native-copy-rotation",
+                       "Partial copyback changed the primary backup route or left it with the spent grant")
+            try writeNativeCodexGrant(base, grant: "native-retry-rotation")
+        }
+
+        try AuthSwap$Codex.restoreDefault()
+        let expectedGrant = change == "retry" || legacy ? "native-retry-rotation" : rotated ? "native-copy-rotation" : "shared-refresh"
+        for (home, account, metadata) in [(base, "personal", "personal-settings"), (profile, selectedAccount, selectedMetadata)] {
+            guard let data = try AuthSwap$Codex.authData(home: home),
+                  let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                throw Failure(description: "Copyback lost a credential")
+            }
+            try expect(Provider$Codex.parseAuth(data)?.accountID == account && json["local_metadata"] as? String == metadata
+                       && Renewal$Codex.refreshToken(home.appendingPathComponent("auth.json")) == expectedGrant,
+                       "Copyback altered the account route, local metadata or grant")
+        }
+        try expect(!AuthSwap$Codex.isSwapped && Fixture.refreshCalls == 0, "Restoration changed the route or made a refresh request")
+
+        if change == "restart" {
+            let state: [String: Any] = ["defaults": UserDefaults.standard.dictionaryRepresentation(),
+                                        "keychain": Fixture.codexKeychain]
+            let data = try PropertyListSerialization.data(fromPropertyList: state, format: .binary, options: 0)
+            try data.write(to: Fixture.root.appendingPathComponent("routed-restart.plist"))
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+            process.arguments = ["codex-shared-primary-routing-restart", Fixture.root.path]
+            let output = Pipe()
+            process.standardOutput = output
+            process.standardError = output
+            try process.run()
+            process.waitUntilExit()
+            let diagnostic = String(data: output.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            try expect(process.terminationStatus == 0, "Could not continue the shared grant after restart: " + diagnostic)
+        }
+    }
+
+    private static func codexSharedPrimaryRoutingRestart() throws {
+        let data = try Data(contentsOf: Fixture.root.appendingPathComponent("routed-restart.plist"))
+        guard let state = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let defaults = state["defaults"] as? [String: Any],
+              let keychain = state["keychain"] as? [String: Data] else {
+            throw Failure(description: "Could not restore the simulated restart state")
+        }
+        for (key, value) in defaults { UserDefaults.standard.set(value, forKey: key) }
+        Fixture.codexKeychain = keychain
+        let base = AuthSwap$Codex.baseHome
+        let profile = ProfileDirectories.codexRoot.appendingPathComponent("routed-copy")
+        try writeNativeCodexGrant(base, grant: "native-after-restart")
+        try AuthSwap$Codex.activate(columnID: AuthSwap$Codex.profileColumnID(profile.lastPathComponent), home: profile)
+        try expect(Provider$Codex.readAuth(codexHome: base)?.accountID == "team"
+                   && Renewal$Codex.refreshToken(base.appendingPathComponent("auth.json")) == "native-after-restart",
+                   "Restart lost the rotation or published it under the wrong route")
+        try AuthSwap$Codex.restoreDefault()
+        try expect(Provider$Codex.readAuth(codexHome: base)?.accountID == "personal"
+                   && Renewal$Codex.refreshToken(base.appendingPathComponent("auth.json")) == "native-after-restart",
+                   "Restoring after restart lost the rotation or changed the primary account")
+    }
+
+    @MainActor
+    private static func codexOpaqueObservedPrimary(mode: String, denyDeletion: Bool) async throws {
+        let base = AuthSwap$Codex.baseHome
+        let profile = ProfileDirectories.codexRoot.appendingPathComponent("opaque-copy")
+        let profileID = AuthSwap$Codex.profileColumnID(profile.lastPathComponent)
+        let primaryID = AuthSwap$Codex.defaultColumnID
+        try Fixture.codexLogin(base, account: "observed-primary", mode: mode)
+        let original = try AuthSwap$Codex.authData(home: base)
+        try Fixture.codexMode(profile, "file")
+        guard let original else { throw Failure(description: "Could not create the primary login") }
+        try AuthStorage$Codex(home: profile).save(original)
+        _ = await Provider$Codex().fetch(DiscoveredAccount(id: primaryID, provider: .codex,
+                                                          profileName: "main", source: .codexHome(base)))
+        guard let digest = UserDefaults.standard.dictionary(forKey: "codexNativeGrant")?["grant"] as? String else {
+            throw Failure(description: "The usage poll did not observe the native grant")
+        }
+        Fixture.denyCodexRead = true
+        guard let primary = Discovery$Real().discover().first(where: { $0.id == primaryID }),
+              case .opaque(_, let current)? = AuthSwap$Codex.actionLogin(for: primary) else {
+            throw Failure(description: "Could not confirm the Keychain item by its opaque proof")
+        }
+        let selection = AuthSwap$Codex.actionLogin(for: primary)
+        _ = try AuthSwap$Codex.preflightAction(for: primary, login: selection)
+        Fixture.denyCodexDelete = denyDeletion
+        var removalError: Error?
+        do { try AccountRemoval.remove(primary, expectedLogin: selection) } catch { removalError = error }
+        Fixture.denyCodexDelete = false
+        Fixture.denyCodexRead = false
+
+        let retired = UserDefaults.standard.stringArray(forKey: "codexRetiredNativeGrants") ?? []
+        if denyDeletion {
+            guard case AuthStorage$Codex.Failure.keychain(errSecAuthFailed)? = removalError else {
+                throw Failure(description: "Removal never reached the denied Keychain deletion")
+            }
+            try expect(try current(), "Denied deletion replaced the confirmed item")
+            try expect(Fixture.codexKeychain[Fixture.codexKey(base)] == original && !retired.contains(digest),
+                       "Denied deletion lost the original item or quarantined its still-owned grant")
+        } else {
+            try expect(removalError == nil && Fixture.codexKeychain[Fixture.codexKey(base)] == nil
+                       && retired.contains(digest), "Deletion retained the opaque primary or released the unverified grant")
+            _ = await Renewal$Codex.shared.renew(columnID: profileID, home: profile, force: true)
+            try expect(Fixture.refreshCalls == 0, "A surviving copy reused the opaque primary grant")
+        }
+        try expect(try AuthSwap$Codex.authData(home: profile) == original, "Primary removal changed the independent copy")
+    }
+
     @MainActor
     private static func auditCopiedPrimaryCycle(switchCopy: Bool, restart: Bool = false, removePrimary: Bool = false) async throws {
         let base = AuthSwap$Codex.baseHome

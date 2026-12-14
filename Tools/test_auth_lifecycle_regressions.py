@@ -359,6 +359,9 @@ class AuthenticationLifecycleRegressions(unittest.TestCase):
     def test_unavailable_profile_replaces_stale_relogin_status(self):
         self.check_scenario("usage-unavailable-reauth")
 
+    def test_returning_profile_rechecks_a_failed_poll_even_with_fresh_cache(self):
+        self.check_scenario("usage-unavailable-failure")
+
     def test_returning_profile_preserves_its_rate_limit_backoff(self):
         self.check_scenario("usage-unavailable-backoff")
 
@@ -369,10 +372,18 @@ class AuthenticationLifecycleRegressions(unittest.TestCase):
         self.check_scenario("usage-cli-file-outage")
 
     def test_cli_removal_waits_for_the_active_poll(self):
-        self.check_scenario("remove-cli-during-poll:confirm")
+        for provider in ("kimi", "grok"):
+            with self.subTest(provider=provider):
+                self.check_scenario(f"remove-cli-during-poll:confirm:{provider}")
 
     def test_cancelling_cli_removal_allows_polling_to_resume(self):
-        self.check_scenario("remove-cli-during-poll:cancel")
+        self.check_scenario("remove-cli-during-poll:cancel:grok")
+
+    def test_cli_removal_refuses_a_directory_changed_during_the_active_poll(self):
+        for provider in ("kimi", "grok"):
+            for mode in ("replace", "retarget"):
+                with self.subTest(provider=provider, mode=mode):
+                    self.check_scenario(f"remove-cli-during-poll:{mode}:{provider}")
 
     def test_cli_removal_retries_an_interrupted_cleanup(self):
         self.check_scenario("cli-removal-replay:unlink-fails")

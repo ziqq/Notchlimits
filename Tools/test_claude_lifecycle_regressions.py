@@ -71,6 +71,16 @@ class ClaudeLifecycleRegressions(unittest.TestCase):
                 with self.subTest(backend=backend, login=login):
                     self.check_scenario(f"remove-confirmed:{backend}:{login}")
 
+    def test_remove_claude_login_after_native_invalid_grant(self):
+        for backend in ("file", "keychain"):
+            for selection in ("selected", "disabled"):
+                for login in ("unchanged", "replacement"):
+                    with self.subTest(backend=backend, selection=selection, login=login):
+                        self.check_scenario(f"remove-confirmed:{backend}:{login}:{selection}")
+
+    def test_reset_claude_login_recovers_its_selection_after_rollback(self):
+        self.check_desktop_retirement_restart("cleared", case="desktop-rollback")
+
     def test_removal_rechecks_confirmed_claude_login_after_staging(self):
         self.check_scenario("remove-confirmed:keychain:staged")
 

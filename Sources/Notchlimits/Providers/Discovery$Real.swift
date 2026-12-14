@@ -127,12 +127,20 @@ struct Discovery$Real: AccountDiscovery {
 
         func add(name: String, url: URL) {
             let path = url.standardizedFileURL
+            let account = DiscoveredAccount(id: id(for: path), provider: provider, profileName: name, source: source(path))
             guard let present = exists(path) else {
                 deferDiscovery(name: name, path: path)
                 return
             }
-            guard present, seen.insert(credentialPath(path).resolvingSymlinksInPath()).inserted else { return }
-            accounts.append(DiscoveredAccount(id: id(for: path), provider: provider, profileName: name, source: source(path)))
+            guard present else { return }
+            let resolved = credentialPath(path).resolvingSymlinksInPath()
+            guard let directory = account.source.cliCredentialDirectory,
+                  account.cliCredentialOwner?.matches(directory) == true else {
+                deferDiscovery(name: name, path: path)
+                return
+            }
+            guard seen.insert(resolved).inserted else { return }
+            accounts.append(account)
         }
 
         add(name: ProfileDirectories.primaryName, url: primary)

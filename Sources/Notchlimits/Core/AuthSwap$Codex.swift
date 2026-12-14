@@ -1876,22 +1876,26 @@ enum AuthSwap$Codex {
     private struct SourceProof {
         let selected: String
         let backup: String?
-        let intended: String?
+        let intendedSelected: String?
+        let intendedBackup: String?
 
-        var isPending: Bool { intended != nil }
-        var identities: [String] { [selected, backup, intended].compactMap { $0 } }
+        var isPending: Bool { intendedSelected != nil }
+        var identities: [String] { [selected, backup, intendedSelected, intendedBackup].compactMap { $0 } }
 
-        func ownsSelected(_ identity: String) -> Bool { identity == selected || identity == intended }
-        func ownsBackup(_ identity: String) -> Bool { identity == backup || identity == intended }
+        func ownsSelected(_ identity: String) -> Bool { identity == selected || identity == intendedSelected }
+        func ownsBackup(_ identity: String) -> Bool { identity == backup || identity == intendedBackup }
     }
 
-    /// A normal selection stores one digest. During cloned-session copyback,
-    /// three digests fence both atomic writes so a failed save can be retried.
+    /// Fence each copyback destination with its own previous and intended identity.
     private static func sourceProof() throws -> SourceProof? {
         guard let value = UserDefaults.standard.object(forKey: sourceAuthKey) else { return nil }
-        if let identity = value as? String { return SourceProof(selected: identity, backup: nil, intended: nil) }
-        guard let journal = value as? [String], journal.count == 3 else { throw Failure.busy }
-        return SourceProof(selected: journal[0], backup: journal[1], intended: journal[2])
+        if let identity = value as? String {
+            return SourceProof(selected: identity, backup: nil, intendedSelected: nil, intendedBackup: nil)
+        }
+        guard let journal = value as? [String], journal.count == 3 || journal.count == 4 else { throw Failure.busy }
+        // Older receipts wrote the same payload to both destinations.
+        return SourceProof(selected: journal[0], backup: journal[1], intendedSelected: journal[2],
+                           intendedBackup: journal.last)
     }
 
     /// Положить в `~/.codex` вход колонки. Приложение должно быть закрыто.
@@ -2594,18 +2598,26 @@ enum AuthSwap$Codex {
                 // These are copies of one proven session, rather than separate
                 // sessions of the same account. Preserve its native rotation in
                 // the primary backup before advancing the selected baseline.
-                guard let primary, let backupIdentity, let intended = authIdentity(payload) else { throw Failure.busy }
+                guard let primary, let backupIdentity, let intended = authIdentity(payload),
+                      let updatedPrimary = sessionUpdate(from: payload, in: primary.data, preserveFreshEncoding: true),
+                      let intendedBackup = authIdentity(updatedPrimary) else { throw Failure.busy }
                 try requireIdle(backup)
-                UserDefaults.standard.set([identity, backupIdentity, intended], forKey: sourceAuthKey)
+                let defaults = UserDefaults.standard
+                defaults.set([identity, backupIdentity, intended, intendedBackup], forKey: sourceAuthKey)
+                guard defaults.synchronize() else {
+                    defaults.set(savedProof, forKey: sourceAuthKey)
+                    throw Failure.busy
+                }
                 changedProof = true
-                try backup.save(payload, backend: primary.backend, replacing: primary, validating: {
-                    guard try checkedRecord(primary, storage: backup, home: stashHome, owner: backupOwner).matches,
+                try backup.save(updatedPrimary, backend: primary.backend, replacing: primary, validating: {
+                    let currentBackup = try checkedRecord(primary, storage: backup, home: stashHome, owner: backupOwner)
+                    guard currentBackup.matches, currentBackup.record?.data == primary.data,
                           try checkedRecord(record, storage: live, home: baseHome, owner: owner).matches else {
                         throw Failure.busy
                     }
                     try validateProfile()
                 })
-                didAdvancePrimary?(backup, backupOwner, primary, payload)
+                didAdvancePrimary?(backup, backupOwner, primary, updatedPrimary)
             }
             guard try checkedRecord(record, storage: live, home: baseHome, owner: owner).matches else { throw Failure.busy }
             try validateProfile()
@@ -2875,11 +2887,36 @@ enum AuthSwap$Codex {
             if cleansBackup { try requireRemovalOwners(backup) }
             try requireIdle(base)
             if cleansBackup { try requireIdle(backup) }
-            if !restore, try nativeGrantOwner(home: base.home.path) != nil {
-                // Deletion must not erase an unobserved native rotation before
-                // its spent grant has been durably reserved across copies.
-                let native = try base.load(verifyingOwner: true)
-                guard homeKey(baseHome) == base.home.path else { throw Failure.busy }
+            var provisionalGrant: String?
+            defer {
+                // If deletion failed and the same item remains, undo only the
+                // quarantine introduced by this attempt.
+                if let grant = provisionalGrant,
+                   (try? validateRemoval(at: home)) != nil,
+                   (try? releaseNativeGrant(grant)) != nil {
+                    try? flushNativeGrants()
+                }
+            }
+            if !restore, let previousGrant = try nativeGrantOwner(home: base.home.path) {
+                // Deletion must preserve the evidence needed to block replay of a spent native grant.
+                let native: AuthStorage$Codex.Record?
+                do {
+                    native = try base.load(verifyingOwner: true)
+                } catch AuthStorage$Codex.Failure.keychain(let status) {
+                    guard usesSelectedNamespace, case .opaque = expectedLogin, base.mode.usesKeyring,
+                          target.home == base.home, target.mode == base.mode,
+                          previousGrant["home"] == base.home.path, let grant = previousGrant["grant"]
+                    else { throw AuthStorage$Codex.Failure.keychain(status) }
+                    try validateRemoval(at: home)
+                    try requireNative(base, owner: baseOwner)
+                    // The confirmed item can be deleted without a secret read. Its last
+                    // observed grant may already be spent, so quarantine that digest.
+                    if try !retiredNativeGrants().contains(grant) { provisionalGrant = grant }
+                    try retireNativeGrant(grant)
+                    try flushNativeGrants()
+                    native = nil
+                }
+                try requireNativeLocation(base, owner: baseOwner)
                 try observeNativeGrant(native?.data, home: base.home.path)
             }
             let route = PrimaryReturn.Route()
@@ -2928,6 +2965,7 @@ enum AuthSwap$Codex {
                 }
                 try validateRemoval(at: home)
                 try operation(target.validatingMutation(validateMutation))
+                provisionalGrant = nil
                 if retainsLogin { _ = try retainUnreadableBackup(backup, owner: backupOwner) }
             } catch {
                 var recovered: AuthStorage$Codex.Record?
@@ -3332,7 +3370,8 @@ enum AuthSwap$Codex {
 
     /// Preserve each copy's account routing and metadata while advancing only
     /// the shared OAuth credentials. Never create another backend or a new file.
-    private static func sessionUpdate(from fresh: Data, in original: Data) -> Data? {
+    private static func sessionUpdate(from fresh: Data, in original: Data,
+                                      preserveFreshEncoding: Bool = false) -> Data? {
         guard var root = (try? JSONSerialization.jsonObject(with: original)) as? [String: Any],
               var tokens = root["tokens"] as? [String: Any],
               let update = (try? JSONSerialization.jsonObject(with: fresh)) as? [String: Any],
@@ -3340,6 +3379,10 @@ enum AuthSwap$Codex {
         for key in ["access_token", "refresh_token", "id_token"] { tokens[key] = next[key] }
         root["tokens"] = tokens
         root["last_refresh"] = update["last_refresh"]
+        if preserveFreshEncoding,
+           let merged = try? JSONSerialization.data(withJSONObject: root, options: .sortedKeys),
+           let incoming = try? JSONSerialization.data(withJSONObject: update, options: .sortedKeys),
+           merged == incoming { return fresh }
         return try? JSONSerialization.data(withJSONObject: root)
     }
 
@@ -3607,6 +3650,14 @@ enum AuthSwap$Codex {
         }
     }
 
+    private static func releaseNativeGrant(_ grant: String) throws {
+        var retired = try retiredNativeGrants()
+        if retired.remove(grant) != nil {
+            UserDefaults.standard.set(retired.sorted(), forKey: retiredNativeGrantsKey)
+            nativeGrantsDirty = true
+        }
+    }
+
     /// Native rotation retires the grant itself, including unobserved copies
     /// and copies with another account routing or a replaced file directory.
     private static func observeNativeGrant(_ data: Data?, home: String) throws {
@@ -3676,8 +3727,8 @@ enum AuthSwap$Codex {
            let copy = copyInventory().first(where: { grantIdentity($0.record.data) == proof["grant"] }),
            let native = try storage(at: baseHome).load(verifyingOwner: true),
            accountID(native.data) == proof["account"],
-           sameAccount(native.data, copy.record.data),
-           proof["owner"] == nil || primaryAccountOwner(native.data) == proof["owner"],
+           // The native principal owns this grant even when a copy uses another account route.
+           proof["owner"].map({ primaryAccountOwner(native.data) == $0 }) ?? sameAccount(native.data, copy.record.data),
            let baseline = sessionUpdate(from: copy.record.data, in: native.data),
            let owner = DirectoryIdentity.capture(baseHome) {
             primarySession = (baseline, owner, generations[homeKey(baseHome)])

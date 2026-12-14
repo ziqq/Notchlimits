@@ -188,6 +188,17 @@ final class NSMenuItem { var representedObject: Any? }
     def test_audit_copied_lifecycle_native_retry(self):
         self.check_scenario("audit-copied-lifecycle-native-retry")
 
+    def test_codex_shared_primary_copyback_preserves_routes_and_metadata(self):
+        for change in ("steady", "rotation", "retry", "legacy", "restart"):
+            with self.subTest(change=change):
+                self.check_scenario("codex-shared-primary-routing:" + change)
+
+    def test_codex_removal_of_previously_observed_opaque_primary(self):
+        for mode in ("keyring", "auto"):
+            for deletion in ("allow", "deny"):
+                with self.subTest(mode=mode, deletion=deletion):
+                    self.check_scenario(f"codex-opaque-observed-primary:{mode}:{deletion}")
+
     def test_audit_copied_primary_switch(self):
         self.check_scenario("audit-copied-primary-switch")
 

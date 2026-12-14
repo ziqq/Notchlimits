@@ -67,19 +67,13 @@ enum AccountRemoval {
     }
 
     static func cliActionLogin(for account: DiscoveredAccount) throws -> CLIActionLogin? {
-        let directory: URL
+        guard let directory = account.source.cliCredentialDirectory else { return nil }
         let name: String?
-        switch account.source {
-        case .kimiHome(let home):
-            directory = home.appendingPathComponent("credentials")
-            name = nil
-        case .grokAuth(let auth):
-            directory = auth.deletingLastPathComponent()
-            name = auth.lastPathComponent
-        default:
-            return nil
-        }
+        if case .grokAuth(let auth) = account.source { name = auth.lastPathComponent }
+        else { name = nil }
+
         return try withCLICredentialDirectory(directory) { descriptor, owner in
+            guard owner == account.cliCredentialOwner else { throw Failure.busy }
             let names = CLIReceiptNames(authName: name)
             try replayCLIRemoval(descriptor, names: names, authName: name)
             let files = try cliCredentialFiles(in: directory, descriptor: descriptor, name: name)
@@ -625,7 +619,8 @@ enum AccountRemoval {
             }
 
         case .kimiHome, .grokAuth:
-            guard let login = try expectedCLILogin ?? cliActionLogin(for: account), login.source == account.source else {
+            guard let login = try expectedCLILogin ?? cliActionLogin(for: account),
+                  login.columnID == account.id, login.source == account.source, login.owner == account.cliCredentialOwner else {
                 throw Failure.busy
             }
             try removeCLILogin(login)

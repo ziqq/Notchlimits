@@ -11,6 +11,14 @@ enum AccountSource: Equatable {
     case grokAuth(URL)
     /// Только для отладки макета.
     case mock(seed: Int)
+
+    var cliCredentialDirectory: URL? {
+        switch self {
+        case .kimiHome(let home): return home.appendingPathComponent("credentials")
+        case .grokAuth(let auth): return auth.deletingLastPathComponent()
+        default: return nil
+        }
+    }
 }
 
 /// A path alone cannot distinguish a removed profile from its replacement.
@@ -89,6 +97,8 @@ struct DiscoveredAccount: Identifiable, Equatable {
     /// Primary credentials can remain in the backup while the native home is absent.
     let codexHomeMissingPath: String?
     let codexLogin: AuthStorage$Codex.LoginSelection?
+    /// Hold the discovered credential directory across CLI polls and removal.
+    let cliCredentialOwner: DirectoryIdentity?
     /// Почта аккаунта (из конфигов, без Keychain). Для дедупа и подсветки.
     var email: String? = nil
     /// Аккаунт открыт в десктоп-приложении (Claude — по папке данных, Codex —
@@ -106,6 +116,7 @@ struct DiscoveredAccount: Identifiable, Equatable {
         self.isActive = isActive
         self.claudePrimaryOwner = claudePrimaryOwner
         self.codexLogin = codexLogin
+        cliCredentialOwner = source.cliCredentialDirectory.flatMap { DirectoryIdentity.capture($0) }
         if case .claudeKeychain(_, let directory) = source {
             if let directory {
                 claudeConfigOwner = DirectoryIdentity.capture(directory)

@@ -125,7 +125,7 @@ enum CLISelection$Claude {
 
     private struct RetirementProof: Codable {
         let selection: String
-        let owner: ProfileIdentity
+        var owner: ProfileIdentity
         let fromFile: Bool
         let fingerprint: Data?
         var stub: Data?
@@ -151,7 +151,7 @@ enum CLISelection$Claude {
                   nonOAuth.stub != nil || nonOAuth.opaqueKeychain != nil else { return nil }
             self.selection = selection
             self.owner = identity
-            fromFile = false
+            fromFile = nonOAuth.clearedFileLogin == true
             fingerprint = nil
             stub = nonOAuth.stub
             opaqueKeychain = nonOAuth.opaqueKeychain
@@ -180,6 +180,16 @@ enum CLISelection$Claude {
                                                                    verifyingOwner: true, directory: directory),
                   matches(credentials) else { return false }
             return try AuthStorage$Claude.isCurrent(credentials, service: service, directory: directory)
+        }
+
+        func rebindingFile(to directory: DirectoryIdentity) throws -> Self? {
+            let profile = URL(fileURLWithPath: selection)
+            guard fromFile, let current = ProfileIdentity(profile), directory.matches(profile),
+                  try matchesCurrent(directory: directory), directory.matches(profile) else { return nil }
+            var rebound = self
+            rebound.owner = current
+            rebound.directoryMove = nil
+            return rebound
         }
 
         var service: String {
@@ -408,11 +418,9 @@ enum CLISelection$Claude {
                       saved.recoveryService == nil, let move = saved.directoryMove, move == proof.directoryMove,
                       move.fileWasMoved(to: profile, owner: saved.owner),
                       let previous = DirectoryIdentity.capture(move.staged), saved.matchesRoute(),
-                      let credentials = AuthStorage$Claude.credentials(service: saved.service, interactive: false, verifyingOwner: true),
-                      saved.matches(credentials), try AuthStorage$Claude.isCurrent(credentials, service: saved.service),
                       let credentialFile = credentialFileProof(in: owner),
                       AppSwitcher$Claude.verifiedFileRollback(service: saved.service, previous: previous, restored: owner),
-                      var rebound = RetirementProof(selection: saved.selection, owner: owner, credentials: credentials)
+                      var rebound = try saved.rebindingFile(to: owner)
                 else { return }
                 try validate()
                 guard isSameFile(current.fileDescriptor, at: retirement),
@@ -560,8 +568,8 @@ enum CLISelection$Claude {
         let profile = URL(fileURLWithPath: selection)
         let owner = DirectoryIdentity.capture(profile)
         let selectionIsCurrent = AuthStorage$Claude.captureSelectionRevision(for: service)
-        var credentials = AuthStorage$Claude.credentials(service: service, interactive: false, verifyingOwner: true)
-        var restoredOwner: DirectoryIdentity?
+        let credentials = AuthStorage$Claude.credentials(service: service, interactive: false, verifyingOwner: true)
+        var restoredFile: (owner: DirectoryIdentity, proof: String)?
         let proof = owner.flatMap {
             retirementProof(service: service, selection: selection, owner: $0, credentials: credentials)
         }
@@ -573,10 +581,10 @@ enum CLISelection$Claude {
         try moveSelection(from: pointer, to: retirement)
         do {
             try operation({ source, destination in
-                guard credentials?.backend == .file, let owner, credentials?.directory == owner,
-                      let stagedOwner = DirectoryIdentity.capture(descriptor: source),
-                      stagedOwner.isSameDirectory(as: owner) else { return }
-                restoredOwner = DirectoryIdentity.capture(descriptor: destination)
+                guard proof?.fromFile == true, let owner, let stagedOwner = DirectoryIdentity.capture(descriptor: source),
+                      stagedOwner.isSameDirectory(as: owner), let restoredOwner = DirectoryIdentity.capture(descriptor: destination),
+                      let file = AppSwitcher$Claude.credentialFileProof(destination) else { return }
+                restoredFile = (restoredOwner, file)
             }, { source, stage in
                 try archiveReplacedRetirements(at: source)
                 guard var proof else { return nil }
@@ -595,14 +603,13 @@ enum CLISelection$Claude {
                 try moveSelection(from: retirement, to: pointer)
                 throw error
             }
-            let rollbackOwner = owner?.matches(profile) == true ? owner : restoredOwner
-            if credentials?.backend == .file { credentials?.directory = rollbackOwner }
-            guard let rollbackOwner, let credentials, rollbackOwner.matches(profile),
-                  (try? AuthStorage$Claude.isCurrent(credentials, service: service)) == true,
-                  let rollbackProof = RetirementProof(selection: selection, owner: rollbackOwner, credentials: credentials)
-            else { throw error }
+            guard let restoredFile, let proof, restoredFile.owner.matches(profile),
+                  credentialFileProof(in: restoredFile.owner) == restoredFile.proof,
+                  var rollbackProof = try? proof.rebindingFile(to: restoredFile.owner) else { throw error }
+            rollbackProof.rollbackCredentialFile = restoredFile.proof
             try writeProof(rollbackProof, descriptor: descriptor)
-            guard rollbackOwner.matches(profile), isSameFile(descriptor, at: retirement) else { throw error }
+            guard restoredFile.owner.matches(profile), credentialFileProof(in: restoredFile.owner) == restoredFile.proof,
+                  isSameFile(descriptor, at: retirement) else { throw error }
             try moveSelection(from: retirement, to: pointer)
             throw error
         }
