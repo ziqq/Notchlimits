@@ -363,7 +363,7 @@ class AuthenticationLifecycleRegressions(unittest.TestCase):
         self.check_scenario("usage-unavailable-failure")
 
     def test_codex_polling_privacy_and_pausing_around_refresh(self):
-        for phase in ("before-send", "in-flight"):
+        for phase in ("before-send", "in-flight", "resume-after-denied-get"):
             with self.subTest(phase=phase):
                 self.check_scenario(f"codex-polling-privacy:{phase}")
 

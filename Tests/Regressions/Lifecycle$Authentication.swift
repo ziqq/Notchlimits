@@ -72,7 +72,7 @@ enum Lifecycle$Authentication {
             case "usage-unavailable-reauth": try await hideUnavailableRelogin()
             case "usage-unavailable-failure": try await hideUnavailableRelogin(warm: true)
             case "claude-polling-privacy": try await claudePollingPrivacy()
-            case "codex-polling-privacy": try await codexPollingPrivacy(pauseBeforeSend: parts[1] == "before-send")
+            case "codex-polling-privacy": try await codexPollingPrivacy(phase: parts[1])
             case "usage-unavailable-backoff": try await preserveUsageBackoff()
             case "usage-claude-inventory-outage": try await preserveManagedClaudeUsage()
             case "usage-cli-file-outage": try preserveCLIUsage()
@@ -666,7 +666,7 @@ enum Lifecycle$Authentication {
     }
 
     @MainActor
-    private static func codexPollingPrivacy(pauseBeforeSend: Bool) async throws {
+    private static func codexPollingPrivacy(phase: String) async throws {
         let id = "codex:privacy"
         let home = ProfileDirectories.codexRoot.appendingPathComponent("privacy")
         Fixture.keychainExists = false
@@ -674,10 +674,11 @@ enum Lifecycle$Authentication {
         try login(home, account: "privacy", mode: "file", expired: true)
         let original = Renewal$Codex.refreshToken(home.appendingPathComponent("auth.json"))
         let provider = Provider$Codex()
+        let probe = UsageCompletionProbe(provider)
         let store = UsageStore(providers: [.codex: provider], discovery: Discovery$Real())
         try expect(Provider$Codex.isPollingEnabled && original != nil, "Polling should be enabled for existing installations")
         store.setPollingEnabled(false, for: .codex)
-        let restarted = UsageStore(providers: [.codex: provider], discovery: Discovery$Real())
+        let restarted = UsageStore(providers: [.codex: probe], discovery: Discovery$Real())
         restarted.start()
         restarted.refreshAll()
         restarted.refreshStale()
@@ -689,7 +690,7 @@ enum Lifecycle$Authentication {
                    && Fixture.refreshCalls == 0 && Fixture.usageCalls == 0,
                    "Disabled Codex polling started a usage request or OAuth renewal")
 
-        if pauseBeforeSend {
+        if phase == "before-send" {
             Provider$Codex.isPollingEnabled = true
             var pausedAtAdmission = false
             Fixture.beforeDefaultsSynchronization = {
@@ -713,18 +714,31 @@ enum Lifecycle$Authentication {
             }
             try expect(Fixture.refreshCalls == 1 && Fixture.usageCalls == 0, "Expected a single waiting OAuth request")
             restarted.setPollingEnabled(false, for: .codex)
+            if phase == "resume-after-denied-get" {
+                Fixture.onDeniedCodexUsage = {
+                    restarted.setPollingEnabled(true, for: .codex)
+                }
+            }
             Fixture.releaseRefresh()
+            // The rotated file can become readable before the first poll has finished.
             for _ in 0..<400 {
-                if Renewal$Codex.refreshToken(home.appendingPathComponent("auth.json")) == "synthetic-rotated" { break }
+                if await probe.completed == 1 { break }
                 try await Task.sleep(nanoseconds: 5_000_000)
             }
-            try expect(Renewal$Codex.refreshToken(home.appendingPathComponent("auth.json")) == "synthetic-rotated"
+            Fixture.onDeniedCodexUsage = nil
+            let completed = await probe.completed
+            try expect(completed == 1
+                       && Renewal$Codex.refreshToken(home.appendingPathComponent("auth.json")) == "synthetic-rotated"
                        && Fixture.usageCalls == 0, "Pausing lost a rotated token or sent a follow-up usage request")
         }
 
-        restarted.setPollingEnabled(true, for: .codex)
+        if phase == "resume-after-denied-get" {
+            try expect(Provider$Codex.isPollingEnabled, "The rejected GET did not trigger resumption")
+        } else {
+            restarted.setPollingEnabled(true, for: .codex)
+        }
         for _ in 0..<400 {
-            if Fixture.usageCalls > 0 { break }
+            if restarted.columns.first(where: { $0.id == id })?.windows.first?.utilization == 12 { break }
             Fixture.pollingTick?()
             try await Task.sleep(nanoseconds: 5_000_000)
         }
