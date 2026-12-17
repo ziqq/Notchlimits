@@ -42,8 +42,11 @@ enum OAuth$Codex {
 
         // Без ретрая: если сервер токен уже принял, а ответ потерялся, повтор
         // тем же токеном — это `refresh_token_reused` и отзыв входа.
-        switch await HTTPClient.shared.post(tokenURL, headers: ["Accept": "application/json"],
-                                            json: body, retry: false) {
+        let headers = ["Accept": "application/json", "Accept-Language": "*", "User-Agent": "Notchlimits"]
+        switch await HTTPClient.shared.post(tokenURL, headers: headers, json: body, retry: false,
+                                            shouldSend: { Provider$Codex.isPollingEnabled }) {
+        case .failure(.notSent):
+            return .unavailable
         case .failure:
             return .uncertain
         case .success(let response):
@@ -148,7 +151,7 @@ actor Renewal$Codex {
         }) {
             if let result = persist(saved, columnID: pendingID, home: home, currentColumnID: columnID) { return result }
         }
-        guard !terminating else { return .skipped }
+        guard !terminating, Provider$Codex.isPollingEnabled else { return .skipped }
         let renewal: AuthSwap$Codex.Renewal
         do {
             guard let source = try AuthSwap$Codex.beginRenewal(columnID: columnID, home: home, expected: expected) else { return .skipped }

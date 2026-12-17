@@ -211,10 +211,8 @@ final class UsageStore: ObservableObject {
                                               loginID: loginID)
             }
         }
-        if !Provider$Claude.isPollingEnabled {
-            for index in next.indices where next[index].provider == .claude {
-                next[index].status = .paused
-            }
+        for index in next.indices where !pollingIsEnabled(for: next[index].provider) {
+            next[index].status = .paused
         }
         // Забываем расписание исчезнувших профилей.
         let ids = Set(found.map(\.id))
@@ -226,12 +224,16 @@ final class UsageStore: ObservableObject {
         }
     }
 
-    func setClaudePollingEnabled(_ enabled: Bool) {
-        Provider$Claude.isPollingEnabled = enabled
+    func setPollingEnabled(_ enabled: Bool, for provider: Provider) {
+        switch provider {
+        case .claude: Provider$Claude.isPollingEnabled = enabled
+        case .codex: Provider$Codex.isPollingEnabled = enabled
+        default: return
+        }
         rediscover(force: true)
         if enabled {
             let now = Date()
-            for account in accounts where account.provider == .claude {
+            for account in accounts where account.provider == provider {
                 guard let state = runtime[account.id], state.backoffStep == 0 else { continue }
                 runtime[account.id]?.nextDue = now
             }
@@ -239,8 +241,12 @@ final class UsageStore: ObservableObject {
         }
     }
 
-    private func pollingIsEnabled(for account: DiscoveredAccount) -> Bool {
-        account.provider != .claude || Provider$Claude.isPollingEnabled
+    private func pollingIsEnabled(for provider: Provider) -> Bool {
+        switch provider {
+        case .claude: return Provider$Claude.isPollingEnabled
+        case .codex: return Provider$Codex.isPollingEnabled
+        default: return true
+        }
     }
 
     // MARK: - Планировщик
@@ -249,7 +255,7 @@ final class UsageStore: ObservableObject {
         rediscover()
         let now = Date()
         for account in accounts where accountIsAvailable(account.id) {
-            guard pollingIsEnabled(for: account),
+            guard pollingIsEnabled(for: account.provider),
                   !cliRemovalPreparations.contains(account.id), cliPolls[account.id] == nil,
                   var state = runtime[account.id], !state.inFlight, state.nextDue <= now else { continue }
             state.inFlight = true
@@ -267,7 +273,7 @@ final class UsageStore: ObservableObject {
     /// Принудительное обновление (кнопка / пункт меню).
     func refreshAll(force: Bool = true) {
         let now = Date()
-        for account in accounts where pollingIsEnabled(for: account) {
+        for account in accounts where pollingIsEnabled(for: account.provider) {
             guard var state = runtime[account.id] else { continue }
             if force { state.backoffStep = 0 }
             state.nextDue = now
@@ -280,7 +286,7 @@ final class UsageStore: ObservableObject {
     func refreshStale() {
         rediscover(force: true)   // свежий состав и подсветка активного на открытии
         let now = Date()
-        for account in accounts where accountIsAvailable(account.id) && pollingIsEnabled(for: account) {
+        for account in accounts where accountIsAvailable(account.id) && pollingIsEnabled(for: account.provider) {
             guard var state = runtime[account.id], !state.inFlight else { continue }
             let column = columns.first(where: { $0.id == account.id })
             let lastSuccess = state.lastSuccessfulPoll ?? column?.updatedAt ?? cache.load(id: account.id)?.updatedAt
@@ -541,7 +547,7 @@ final class UsageStore: ObservableObject {
     private func canPublishPoll(_ account: DiscoveredAccount, generation: UUID) -> Bool {
         let id = account.id
         guard runtime[id]?.generation == generation else { return false }
-        guard accountIsAvailable(id), pollingIsEnabled(for: account) else {
+        guard accountIsAvailable(id), pollingIsEnabled(for: account.provider) else {
             runtime[id]?.inFlight = false
             return false
         }

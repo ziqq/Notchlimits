@@ -48,7 +48,7 @@ struct GrokProvider: UsageProvider {
             return .failure(L.t("setup.missing.title", "grok"))
         }
         return await Task.detached(priority: .utility) {
-            var environment = ProcessInfo.processInfo.environment
+            var environment = UsageProcess.environment(for: .grok)
             environment["GROK_AUTH_PATH"] = auth.path
             environment["GROK_AUTH"] = nil
             let deadline = DispatchTime.now() + 25

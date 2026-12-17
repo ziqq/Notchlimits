@@ -75,6 +75,8 @@
 "menu.switchCLI" = "Przełączaj CLI";
 "menu.switchCLI.help" = "Przełączaj też Claude Code. Po pierwszej zmianie otwórz nowy terminal. Uruchomione sesje CLI zachowują swoje konto.";
 "menu.claudePolling" = "Sprawdzaj limity Claude";
+"menu.codexPolling" = "Sprawdzaj limity Codex";
+"menu.cliTelemetry" = "Zezwalaj na opcjonalną telemetrię Kimi i Grok";
 "menu.about" = "O programie Notchlimits";
 "menu.quit" = "Zakończ Notchlimits";
 "menu.telemetry" = "Pokaż telemetrię";

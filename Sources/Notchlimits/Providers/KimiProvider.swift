@@ -43,7 +43,7 @@ struct KimiProvider: UsageProvider {
         }
         return await Task.detached(priority: .utility) {
             do {
-                var environment = ProcessInfo.processInfo.environment
+                var environment = UsageProcess.environment(for: .kimi)
                 environment["KIMI_CODE_HOME"] = home.path
                 let process = try UsageProcess(binary: binary,
                                                arguments: ["web", "--no-open", "--port", "\(Int.random(in: 49152...64000))"],
@@ -78,6 +78,8 @@ struct KimiProvider: UsageProvider {
                 }
                 var request = URLRequest(url: url)
                 request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+                request.setValue("*", forHTTPHeaderField: "Accept-Language")
+                request.setValue("Notchlimits", forHTTPHeaderField: "User-Agent")
                 let (data, response) = try await session.data(for: request)
                 guard let http = response as? HTTPURLResponse else { return .failure(L.t("error.noHTTP")) }
                 guard http.statusCode == 200 else { return .failure(L.t("error.http", http.statusCode)) }

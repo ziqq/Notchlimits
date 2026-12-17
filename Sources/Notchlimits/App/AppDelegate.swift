@@ -15,7 +15,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private enum Setting: Int {
-        case telemetry, keepAwake, keepDisplayOn, loginItem, switchCLI, claudePolling
+        case telemetry, keepAwake, keepDisplayOn, loginItem, switchCLI, claudePolling, codexPolling, cliTelemetry
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -216,6 +216,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(switchCLI)
         menu.addItem(settingItem(L.t("menu.claudePolling"), .claudePolling,
                                  state: Provider$Claude.isPollingEnabled ? .on : .off))
+        menu.addItem(settingItem(L.t("menu.codexPolling"), .codexPolling,
+                                 state: Provider$Codex.isPollingEnabled ? .on : .off))
+        menu.addItem(settingItem(L.t("menu.cliTelemetry"), .cliTelemetry,
+                                 state: UsageProcess.allowsOptionalTelemetry ? .on : .off))
         menu.addItem(.separator())
 
         let hotKeyItem = NSMenuItem(title: L.t("menu.hotKey", hotKeys.displayName),
@@ -305,7 +309,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             enabled = CLISelection$Claude.isEnabled
         case .claudePolling:
             enabled = !Provider$Claude.isPollingEnabled
-            store.setClaudePollingEnabled(enabled)
+            store.setPollingEnabled(enabled, for: .claude)
+        case .codexPolling:
+            enabled = !Provider$Codex.isPollingEnabled
+            store.setPollingEnabled(enabled, for: .codex)
+        case .cliTelemetry:
+            UsageProcess.allowsOptionalTelemetry.toggle()
+            enabled = UsageProcess.allowsOptionalTelemetry
         case nil:
             return
         }

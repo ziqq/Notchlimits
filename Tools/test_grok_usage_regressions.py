@@ -16,6 +16,11 @@ import sys
 scenario = os.environ["NOTCHLIMITS_GROK_FIXTURE"]
 assert os.environ["GROK_AUTH_PATH"] == os.environ["NOTCHLIMITS_GROK_FIXTURE_AUTH"]
 assert "GROK_AUTH" not in os.environ
+allowed = os.environ["NOTCHLIMITS_FIXTURE_TELEMETRY_ALLOWED"] == "1"
+for name in ("GROK_TELEMETRY_ENABLED", "GROK_TELEMETRY_TRACE_UPLOAD", "GROK_TELEMETRY_MIXPANEL_ENABLED",
+             "GROK_EXTERNAL_OTEL", "GROK_FEEDBACK_ENABLED"):
+    assert os.environ[name] == ("1" if allowed and name != "GROK_TELEMETRY_MIXPANEL_ENABLED" else "0")
+
 reset = "2026-12-20T10:30:00Z"
 if sys.argv[1:] == ["agent", "--no-leader", "stdio"]:
     for line in sys.stdin:
@@ -62,6 +67,36 @@ else:
 """
 
 
+KIMI_CLI = """
+import http.server
+import os
+import sys
+
+assert sys.argv[1:4] == ["web", "--no-open", "--port"]
+assert os.environ["KIMI_CODE_HOME"] == os.environ["NOTCHLIMITS_KIMI_FIXTURE_HOME"]
+allowed = os.environ["NOTCHLIMITS_FIXTURE_TELEMETRY_ALLOWED"] == "1"
+assert os.environ.get("KIMI_DISABLE_TELEMETRY") == (None if allowed else "1")
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if (self.headers.get("Authorization"), self.headers.get("Accept-Language"), self.headers.get("User-Agent")) != (
+            "Bearer synthetic-server-token", "*", "Notchlimits"
+        ):
+            self.send_error(400)
+            return
+        body = b'{"code":0,"data":{"kind":"ok","quota":{"usages":{"limit5h":{"usedRatio":0.25}}}}}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+with http.server.HTTPServer(("127.0.0.1", 0), Handler) as server:
+    print(f"Local: http://127.0.0.1:{server.server_port}/", flush=True)
+    server.serve_forever()
+"""
+
+
 @unittest.skipUnless(sys.platform == "darwin", "Notchlimits runs on macOS")
 class GrokUsageRegressions(unittest.TestCase):
     @classmethod
@@ -75,9 +110,12 @@ class GrokUsageRegressions(unittest.TestCase):
         cls.cli = pathlib.Path(build.name) / "grok"
         cls.cli.write_text(f"#!{sys.executable}\n" + CLI)
         cls.cli.chmod(0o700)
+        cls.kimi_cli = pathlib.Path(build.name) / "kimi"
+        cls.kimi_cli.write_text(f"#!{sys.executable}\n" + KIMI_CLI)
+        cls.kimi_cli.chmod(0o700)
 
     def test_account_usage_across_cli_versions(self):
-        for scenario in ("unified", "legacy", "without-percent", "empty", "signed-out", "malformed", "no-billing-data", "legacy-error"):
+        for scenario in ("unified", "unified-allowed", "legacy", "without-percent", "empty", "signed-out", "malformed", "no-billing-data", "legacy-error"):
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as directory:
                 result = run_fixture(self.executable, scenario, directory, self.cli)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -92,3 +130,10 @@ class GrokUsageRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             result = run_fixture(self.executable, "kimi", directory)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+    def test_kimi_usage_respects_optional_telemetry_setting(self):
+        for scenario in ("kimi-default", "kimi-allowed"):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as directory:
+                result = run_fixture(self.executable, scenario, directory, self.kimi_cli)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

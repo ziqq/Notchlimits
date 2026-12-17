@@ -1,10 +1,15 @@
 # Changelog
 
 
-## Unreleased
-- **ADDED** — **Settings → Poll Claude limits** pauses automatic and manual usage requests and their OAuth refreshes.
-- **CHANGED** — Claude usage and OAuth requests omit system language preferences. OAuth requests use a Notchlimits
+## 1.6.0 - 17/12/2026
+- **ADDED** — Separate Claude and Codex polling controls pause automatic and manual usage requests and related
+  OAuth refreshes.
+- **ADDED** — Optional telemetry is off by default for the Kimi and Grok CLI processes that fetch usage. The setting
+  allows those processes to follow their own telemetry preferences.
+- **CHANGED** — Claude and Codex requests omit system language preferences. OAuth requests use a Notchlimits
   user agent without the system networking and OS versions.
+- **FIXED** — Account renewal, switching and removal preserve the original credential owner and do not publish
+  usage or restore a backup under a replacement account.
 - **FIXED** — KIMI and GROK show “Usage unavailable” when a successful response contains no limits, and clear old
   usage values. GROK reads account limits through `grok usage --json` on current CLI versions.
 

@@ -26,6 +26,7 @@ struct HTTPClient {
     }
 
     enum Failure: Error {
+        case notSent
         case transport(String)
     }
 
@@ -60,7 +61,9 @@ struct HTTPClient {
                 request.httpBody = body
                 for (key, value) in headers { request.setValue(value, forHTTPHeaderField: key) }
 
-                guard shouldSend() else { break }
+                guard shouldSend() else {
+                    return .failure(attempt == 0 ? .notSent : .transport(lastError))
+                }
                 let (data, response) = try await session.data(for: request)
                 guard let http = response as? HTTPURLResponse else {
                     lastError = L.t("error.noHTTP")

@@ -75,6 +75,8 @@
 "menu.switchCLI" = "CLI 전환";
 "menu.switchCLI.help" = "Claude Code도 전환합니다. 첫 전환 후 새 터미널을 여세요. 실행 중인 CLI 세션은 기존 계정을 유지합니다.";
 "menu.claudePolling" = "Claude 한도 확인";
+"menu.codexPolling" = "Codex 한도 확인";
+"menu.cliTelemetry" = "Kimi와 Grok의 선택적 텔레메트리 허용";
 "menu.about" = "Notchlimits 정보";
 "menu.quit" = "Notchlimits 종료";
 "menu.telemetry" = "텔레메트리 표시";

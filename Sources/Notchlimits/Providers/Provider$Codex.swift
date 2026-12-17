@@ -6,6 +6,10 @@ import Foundation
 /// Bearer-токен из auth.json, идентификатор аккаунта отдельным заголовком
 /// и User-Agent вида codex_cli_rs/<версия>.
 struct Provider$Codex: UsageProvider {
+    static var isPollingEnabled: Bool {
+        get { UserDefaults.standard.object(forKey: "codexUsagePolling") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "codexUsagePolling") }
+    }
 
     private let endpoint = URL(string: "https://chatgpt.com/backend-api/wham/usage")!
 
@@ -22,7 +26,8 @@ struct Provider$Codex: UsageProvider {
     }
 
     func fetchValidated(_ account: DiscoveredAccount) async -> UsageFetchResult {
-        await fetchResult(account)
+        guard Self.isPollingEnabled else { return UsageFetchResult(outcome: .superseded) }
+        return await fetchResult(account)
     }
 
     /// nil means the routed login has no readable and current proof.
@@ -104,10 +109,11 @@ struct Provider$Codex: UsageProvider {
             "Authorization": "Bearer \(auth.accessToken)",
             "ChatGPT-Account-ID": auth.accountID,
             "User-Agent": Self.userAgent,
-            "Accept": "application/json"
+            "Accept": "application/json",
+            "Accept-Language": "*"
         ]
 
-        let response = await HTTPClient.shared.get(endpoint, headers: headers)
+        let response = await HTTPClient.shared.get(endpoint, headers: headers, shouldSend: { Self.isPollingEnabled })
         do {
             guard try AuthSwap$Codex.isCurrent(snapshot, columnID: columnID, home: home) else { return checked(.superseded) }
         } catch { return checked(.failure(error.localizedDescription)) }

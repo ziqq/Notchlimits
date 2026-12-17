@@ -75,6 +75,8 @@
 "menu.switchCLI" = "Switch CLI";
 "menu.switchCLI.help" = "Also switch Claude Code. Open a new terminal after the first switch. Running CLI sessions keep their account.";
 "menu.claudePolling" = "Poll Claude limits";
+"menu.codexPolling" = "Poll Codex limits";
+"menu.cliTelemetry" = "Allow optional Kimi and Grok telemetry";
 "menu.about" = "About Notchlimits";
 "menu.quit" = "Quit Notchlimits";
 "menu.telemetry" = "Show telemetry";

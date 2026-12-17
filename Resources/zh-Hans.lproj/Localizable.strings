@@ -75,6 +75,8 @@
 "menu.switchCLI" = "切换CLI";
 "menu.switchCLI.help" = "同时切换Claude Code。首次切换后请打开新终端。正在运行的CLI会话保留原账号。";
 "menu.claudePolling" = "轮询 Claude 用量限制";
+"menu.codexPolling" = "轮询 Codex 用量限制";
+"menu.cliTelemetry" = "允许 Kimi 和 Grok 的可选遥测";
 "menu.about" = "关于 Notchlimits";
 "menu.quit" = "退出 Notchlimits";
 "menu.telemetry" = "显示遥测";

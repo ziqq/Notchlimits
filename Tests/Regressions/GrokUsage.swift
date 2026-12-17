@@ -6,7 +6,7 @@ enum AuthStorage$Codex {
 }
 
 enum BinaryLocator {
-    static func kimi() -> URL? { nil }
+    static func kimi() -> URL? { URL(fileURLWithPath: CommandLine.arguments[3]) }
     static func grok() -> URL? { URL(fileURLWithPath: CommandLine.arguments[3]) }
 }
 
@@ -14,11 +14,33 @@ enum BinaryLocator {
 enum GrokUsage {
     static func main() async {
         let scenario = CommandLine.arguments[1]
+        let fixture = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)
         if scenario == "kimi" {
             checkKimiQuota()
             return
         }
-        let fixture = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)
+        let telemetryAllowed = scenario.hasSuffix("-allowed")
+        if telemetryAllowed {
+            UserDefaults.standard.setVolatileDomain(["allowUsageCLITelemetry": true], forName: UserDefaults.argumentDomain)
+        }
+        setenv("NOTCHLIMITS_FIXTURE_TELEMETRY_ALLOWED", telemetryAllowed ? "1" : "0", 1)
+        if scenario.hasPrefix("kimi-") {
+            setenv("NOTCHLIMITS_KIMI_FIXTURE_HOME", fixture.path, 1)
+            unsetenv("KIMI_DISABLE_TELEMETRY")
+            do {
+                try Data("synthetic-server-token".utf8).write(to: fixture.appendingPathComponent("server.token"))
+                let account = DiscoveredAccount(id: "kimi:fixture", provider: .kimi, profileName: "fixture",
+                                                source: .kimiHome(fixture))
+                guard case .success(let snapshot) = await KimiProvider().fetch(account),
+                      snapshot.windows.first?.utilization == 25 else { exit(1) }
+                return
+            } catch { exit(1) }
+        }
+        for key in ["GROK_TELEMETRY_ENABLED", "GROK_TELEMETRY_TRACE_UPLOAD",
+                    "GROK_TELEMETRY_MIXPANEL_ENABLED", "GROK_EXTERNAL_OTEL", "GROK_FEEDBACK_ENABLED"] {
+            setenv(key, key == "GROK_TELEMETRY_MIXPANEL_ENABLED" ? "0" : "1", 1)
+        }
+
         let auth = fixture.appendingPathComponent("selected-auth.json")
         setenv("NOTCHLIMITS_GROK_FIXTURE", scenario, 1)
         setenv("NOTCHLIMITS_GROK_FIXTURE_AUTH", auth.path, 1)
@@ -28,7 +50,7 @@ enum GrokUsage {
         let expectedReset = Format.iso8601("2026-12-20T10:30:00Z")
         let passed: Bool
         switch (scenario, outcome) {
-        case ("unified", .success(let usage)):
+        case ("unified", .success(let usage)), ("unified-allowed", .success(let usage)):
             passed = usage.subtitle == "Free" && usage.windows.count == 1
                 && usage.windows.first?.utilization == 34.5 && usage.windows.first?.resetsAt == expectedReset
         case ("legacy", .success(let usage)):

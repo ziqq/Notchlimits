@@ -5,6 +5,29 @@ import Foundation
 final class UsageProcess {
     enum Failure: Error { case timeout, closed, invalidOutput }
 
+    static var allowsOptionalTelemetry: Bool {
+        get { UserDefaults.standard.bool(forKey: "allowUsageCLITelemetry") }
+        set { UserDefaults.standard.set(newValue, forKey: "allowUsageCLITelemetry") }
+    }
+
+    /// Apply only to the CLI children that fetch usage. Opting in leaves their own preferences in control.
+    static func environment(for provider: Provider) -> [String: String] {
+        var environment = ProcessInfo.processInfo.environment
+        guard !allowsOptionalTelemetry else { return environment }
+        switch provider {
+        case .kimi:
+            environment["KIMI_DISABLE_TELEMETRY"] = "1"
+        case .grok:
+            for key in ["GROK_TELEMETRY_ENABLED", "GROK_TELEMETRY_TRACE_UPLOAD",
+                        "GROK_TELEMETRY_MIXPANEL_ENABLED", "GROK_EXTERNAL_OTEL", "GROK_FEEDBACK_ENABLED"] {
+                environment[key] = "0"
+            }
+        default:
+            break
+        }
+        return environment
+    }
+
     private let process = Process()
     private let input = Pipe()
     private let output = Pipe()

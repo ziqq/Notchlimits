@@ -75,6 +75,8 @@
 "menu.switchCLI" = "CLIを切り替える";
 "menu.switchCLI.help" = "Claude Codeも切り替えます。初回切替後に新しいターミナルを開いてください。実行中のCLIセッションは元のアカウントを維持します。";
 "menu.claudePolling" = "Claudeの利用上限を取得";
+"menu.codexPolling" = "Codexの利用上限を取得";
+"menu.cliTelemetry" = "KimiとGrokの任意テレメトリーを許可";
 "menu.about" = "Notchlimits について";
 "menu.quit" = "Notchlimitsを終了";
 "menu.telemetry" = "テレメトリーを表示";
