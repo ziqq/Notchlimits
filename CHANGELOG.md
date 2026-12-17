@@ -1,6 +1,14 @@
 # Changelog
 
 
+## Unreleased
+- **ADDED** — **Settings → Poll Claude limits** pauses automatic and manual usage requests and their OAuth refreshes.
+- **CHANGED** — Claude usage and OAuth requests omit system language preferences. OAuth requests use a Notchlimits
+  user agent without the system networking and OS versions.
+- **FIXED** — KIMI and GROK show “Usage unavailable” when a successful response contains no limits, and clear old
+  usage values. GROK reads account limits through `grok usage --json` on current CLI versions.
+
+
 ## 1.5.3 - 12/11/2026
 - **CHANGED**: The update dialog follows the system layout, with a leading icon and text and two equally wide buttons.
 - **FIXED**: GROK aligns its unavailable usage and reset rows with adjacent columns and shows an empty gray track.
