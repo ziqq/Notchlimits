@@ -25,16 +25,26 @@ enum GrokUsage {
         }
         setenv("NOTCHLIMITS_FIXTURE_TELEMETRY_ALLOWED", telemetryAllowed ? "1" : "0", 1)
         if scenario.hasPrefix("kimi-") {
+            guard UsageProcess.allowsOptionalTelemetry == telemetryAllowed else {
+                print("Unexpected telemetry preference for \(scenario)")
+                exit(1)
+            }
             setenv("NOTCHLIMITS_KIMI_FIXTURE_HOME", fixture.path, 1)
             unsetenv("KIMI_DISABLE_TELEMETRY")
             do {
                 try Data("synthetic-server-token".utf8).write(to: fixture.appendingPathComponent("server.token"))
                 let account = DiscoveredAccount(id: "kimi:fixture", provider: .kimi, profileName: "fixture",
                                                 source: .kimiHome(fixture))
-                guard case .success(let snapshot) = await KimiProvider().fetch(account),
-                      snapshot.windows.first?.utilization == 25 else { exit(1) }
+                let outcome = await KimiProvider().fetch(account)
+                guard case .success(let snapshot) = outcome, snapshot.windows.first?.utilization == 25 else {
+                    print("Unexpected Kimi usage outcome for \(scenario): \(outcome)")
+                    exit(1)
+                }
                 return
-            } catch { exit(1) }
+            } catch {
+                print("Could not prepare Kimi fixture: \(error)")
+                exit(1)
+            }
         }
         for key in ["GROK_TELEMETRY_ENABLED", "GROK_TELEMETRY_TRACE_UPLOAD",
                     "GROK_TELEMETRY_MIXPANEL_ENABLED", "GROK_EXTERNAL_OTEL", "GROK_FEEDBACK_ENABLED"] {

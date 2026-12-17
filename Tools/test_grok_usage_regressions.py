@@ -70,18 +70,28 @@ else:
 KIMI_CLI = """
 import http.server
 import os
+import pathlib
+import socketserver
 import sys
+
+def trace(message):
+    with (pathlib.Path(os.environ["NOTCHLIMITS_KIMI_FIXTURE_HOME"]) / "kimi.log").open("a") as log:
+        print(message, file=log)
 
 assert sys.argv[1:4] == ["web", "--no-open", "--port"]
 assert os.environ["KIMI_CODE_HOME"] == os.environ["NOTCHLIMITS_KIMI_FIXTURE_HOME"]
 allowed = os.environ["NOTCHLIMITS_FIXTURE_TELEMETRY_ALLOWED"] == "1"
-assert os.environ.get("KIMI_DISABLE_TELEMETRY") == (None if allowed else "1")
+telemetry_disabled = os.environ.get("KIMI_DISABLE_TELEMETRY")
+trace(f"KIMI_DISABLE_TELEMETRY={telemetry_disabled!r}, opt-in={allowed}")
+assert telemetry_disabled == (None if allowed else "1")
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        trace(self.path)
         if (self.headers.get("Authorization"), self.headers.get("Accept-Language"), self.headers.get("User-Agent")) != (
             "Bearer synthetic-server-token", "*", "Notchlimits"
         ):
+            trace("Unexpected loopback request headers")
             self.send_error(400)
             return
         body = b'{"code":0,"data":{"kind":"ok","quota":{"usages":{"limit5h":{"usedRatio":0.25}}}}}'
@@ -91,9 +101,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-with http.server.HTTPServer(("127.0.0.1", 0), Handler) as server:
-    print(f"Local: http://127.0.0.1:{server.server_port}/", flush=True)
-    server.serve_forever()
+# HTTPServer performs a hostname lookup in server_bind. The fixture only needs loopback.
+try:
+    with socketserver.TCPServer(("127.0.0.1", 0), Handler) as server:
+        port = server.server_address[1]
+        trace(f"Listening on {port}")
+        print(f"Local: http://127.0.0.1:{port}/", flush=True)
+        server.serve_forever()
+except OSError as error:
+    trace(f"Loopback server failed: {error}")
+    raise
 """
 
 
@@ -136,4 +153,7 @@ class GrokUsageRegressions(unittest.TestCase):
         for scenario in ("kimi-default", "kimi-allowed"):
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as directory:
                 result = run_fixture(self.executable, scenario, directory, self.kimi_cli)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                if result.returncode:
+                    log = pathlib.Path(directory) / "kimi.log"
+                    diagnostic = log.read_text() if log.exists() else "Kimi command produced no startup log"
+                    self.fail(f"{result.stdout}{result.stderr}\n{diagnostic}")
