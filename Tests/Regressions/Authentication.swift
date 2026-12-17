@@ -83,7 +83,7 @@ private enum Fixture {
     static var managedCodex: [String: String] = [:]
     static var failKeychainSave = false
     static var refreshCalls = 0
-    static var onDeniedCodexUsage: (@MainActor () -> Void)?
+    static var onDeniedUsage: (@MainActor () -> Void)?
     static var lastAuthorization = ""
     static var cliVersion = "2.1.278"
     static var shell = "/bin/zsh"
@@ -916,7 +916,7 @@ struct HTTPClient {
     func get(_ url: URL, headers: [String: String],
              shouldSend: () -> Bool = { true }) async -> Result<Response, Failure> {
         guard shouldSend() else {
-            if url.host == "chatgpt.com" { await Fixture.onDeniedCodexUsage?() }
+            await Fixture.onDeniedUsage?()
             return .failure(.notSent)
         }
         Fixture.lock.lock()

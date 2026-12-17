@@ -368,7 +368,9 @@ class AuthenticationLifecycleRegressions(unittest.TestCase):
                 self.check_scenario(f"codex-polling-privacy:{phase}")
 
     def test_claude_polling_privacy_and_pausing_during_refresh(self):
-        self.check_scenario("claude-polling-privacy")
+        for phase in ("in-flight", "resume-after-denied-get"):
+            with self.subTest(phase=phase):
+                self.check_scenario(f"claude-polling-privacy:{phase}")
 
     def test_returning_profile_preserves_its_rate_limit_backoff(self):
         self.check_scenario("usage-unavailable-backoff")

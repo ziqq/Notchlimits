@@ -216,9 +216,10 @@ actor Provider$Claude: UsageProvider {
             return checked(.superseded)
         }
         switch response {
-        case .failure(let error):
-            if case .transport(let message) = error { return checked(.failure(message)) }
-            return checked(.failure(L.t("error.network")))
+        case .failure(.notSent):
+            return checked(.superseded)
+        case .failure(.transport(let message)):
+            return checked(.failure(message))
 
         case .success(let response):
             switch response.status {

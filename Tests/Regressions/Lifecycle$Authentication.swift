@@ -71,7 +71,7 @@ enum Lifecycle$Authentication {
             case "usage-panel-swap-busy": try await openPanelDuringCodexRead()
             case "usage-unavailable-reauth": try await hideUnavailableRelogin()
             case "usage-unavailable-failure": try await hideUnavailableRelogin(warm: true)
-            case "claude-polling-privacy": try await claudePollingPrivacy()
+            case "claude-polling-privacy": try await claudePollingPrivacy(resumeDuringPoll: parts[1] == "resume-after-denied-get")
             case "codex-polling-privacy": try await codexPollingPrivacy(phase: parts[1])
             case "usage-unavailable-backoff": try await preserveUsageBackoff()
             case "usage-claude-inventory-outage": try await preserveManagedClaudeUsage()
@@ -610,7 +610,7 @@ enum Lifecycle$Authentication {
     }
 
     @MainActor
-    private static func claudePollingPrivacy() async throws {
+    private static func claudePollingPrivacy(resumeDuringPoll: Bool) async throws {
         let id = "claude:" + Fixture.service
         Fixture.manualPollingTimer = true
         Fixture.discoveredClaudeService = Fixture.service
@@ -619,11 +619,12 @@ enum Lifecycle$Authentication {
         Fixture.response = .heldRenewed
         defer { Fixture.releaseRefresh() }
         let provider = Provider$Claude()
+        let probe = UsageCompletionProbe(provider)
 
         try expect(Provider$Claude.isPollingEnabled, "Polling should be enabled for existing installations")
         let store = UsageStore(providers: [.claude: provider], discovery: Discovery$Real())
         store.setPollingEnabled(false, for: .claude)
-        let restarted = UsageStore(providers: [.claude: provider], discovery: Discovery$Real())
+        let restarted = UsageStore(providers: [.claude: probe], discovery: Discovery$Real())
         restarted.start()
         restarted.refreshAll()
         restarted.refreshStale()
@@ -643,17 +644,26 @@ enum Lifecycle$Authentication {
                    && Fixture.claudeRefreshHeaders["User-Agent"] == "Notchlimits",
                    "The resumed refresh sent extra metadata or did not start")
         restarted.setPollingEnabled(false, for: .claude)
+        if resumeDuringPoll {
+            Fixture.onDeniedUsage = { restarted.setPollingEnabled(true, for: .claude) }
+        }
         Fixture.releaseRefresh()
         for _ in 0..<400 {
-            if AuthStorage$Claude.parse(Fixture.keychain)?.refreshToken == "synthetic-rotated" { break }
+            if await probe.completed == 1 { break }
             try await Task.sleep(nanoseconds: 5_000_000)
         }
-        try expect(AuthStorage$Claude.parse(Fixture.keychain)?.refreshToken == "synthetic-rotated"
+        Fixture.onDeniedUsage = nil
+        let completed = await probe.completed
+        try expect(completed == 1 && AuthStorage$Claude.parse(Fixture.keychain)?.refreshToken == "synthetic-rotated"
                    && Fixture.usageCalls == 0, "Pausing lost a rotated token or sent a follow-up usage request")
 
-        restarted.setPollingEnabled(true, for: .claude)
+        if resumeDuringPoll {
+            try expect(Provider$Claude.isPollingEnabled, "The rejected GET did not trigger resumption")
+        } else {
+            restarted.setPollingEnabled(true, for: .claude)
+        }
         for _ in 0..<400 {
-            if Fixture.usageCalls > 0 { break }
+            if restarted.columns.first(where: { $0.id == id })?.windows.first?.utilization == 12 { break }
             Fixture.pollingTick?()
             try await Task.sleep(nanoseconds: 5_000_000)
         }
@@ -715,7 +725,7 @@ enum Lifecycle$Authentication {
             try expect(Fixture.refreshCalls == 1 && Fixture.usageCalls == 0, "Expected a single waiting OAuth request")
             restarted.setPollingEnabled(false, for: .codex)
             if phase == "resume-after-denied-get" {
-                Fixture.onDeniedCodexUsage = {
+                Fixture.onDeniedUsage = {
                     restarted.setPollingEnabled(true, for: .codex)
                 }
             }
@@ -725,7 +735,7 @@ enum Lifecycle$Authentication {
                 if await probe.completed == 1 { break }
                 try await Task.sleep(nanoseconds: 5_000_000)
             }
-            Fixture.onDeniedCodexUsage = nil
+            Fixture.onDeniedUsage = nil
             let completed = await probe.completed
             try expect(completed == 1
                        && Renewal$Codex.refreshToken(home.appendingPathComponent("auth.json")) == "synthetic-rotated"
