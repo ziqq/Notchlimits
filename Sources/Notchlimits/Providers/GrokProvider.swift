@@ -150,7 +150,10 @@ struct GrokProvider: UsageProvider {
             let window = LimitWindow(key: period ?? "credits", title: title, utilization: percent, resetsAt: reset)
             return .success(UsageSnapshot(subtitle: plan, windows: [window]))
         }
-        guard let reset else { return .failure(L.t("column.usageUnavailable")) }
+        guard let reset else {
+            guard percent == nil else { return .failure(L.t("error.parse")) }
+            return .success(UsageSnapshot(subtitle: plan, windows: []))
+        }
         return .success(UsageSnapshot(subtitle: plan, windows: [],
                                      stats: [UsageStat(key: "period", label: title, value: reset.formatted(date: .abbreviated, time: .shortened))]))
     }

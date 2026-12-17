@@ -15,7 +15,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private enum Setting: Int {
-        case telemetry, keepAwake, keepDisplayOn, loginItem, switchCLI
+        case telemetry, keepAwake, keepDisplayOn, loginItem, switchCLI, claudePolling
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -214,6 +214,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         switchCLI.toolTip = L.t("menu.switchCLI.help")
         switchCLI.view?.toolTip = switchCLI.toolTip
         menu.addItem(switchCLI)
+        menu.addItem(settingItem(L.t("menu.claudePolling"), .claudePolling,
+                                 state: Provider$Claude.isPollingEnabled ? .on : .off))
         menu.addItem(.separator())
 
         let hotKeyItem = NSMenuItem(title: L.t("menu.hotKey", hotKeys.displayName),
@@ -301,6 +303,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .switchCLI:
             CLISelection$Claude.isEnabled.toggle()
             enabled = CLISelection$Claude.isEnabled
+        case .claudePolling:
+            enabled = !Provider$Claude.isPollingEnabled
+            store.setClaudePollingEnabled(enabled)
         case nil:
             return
         }

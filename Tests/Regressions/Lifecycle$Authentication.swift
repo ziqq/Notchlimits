@@ -71,6 +71,7 @@ enum Lifecycle$Authentication {
             case "usage-panel-swap-busy": try await openPanelDuringCodexRead()
             case "usage-unavailable-reauth": try await hideUnavailableRelogin()
             case "usage-unavailable-failure": try await hideUnavailableRelogin(warm: true)
+            case "claude-polling-privacy": try await claudePollingPrivacy()
             case "usage-unavailable-backoff": try await preserveUsageBackoff()
             case "usage-claude-inventory-outage": try await preserveManagedClaudeUsage()
             case "usage-cli-file-outage": try preserveCLIUsage()
@@ -605,6 +606,62 @@ enum Lifecycle$Authentication {
             try expect(try currentUsageColumn(store, id: id).fromCache && Fixture.usageCalls == 3,
                        "Recovery did not preserve cached data or ran more than one recheck")
         }
+    }
+
+    @MainActor
+    private static func claudePollingPrivacy() async throws {
+        let id = "claude:" + Fixture.service
+        Fixture.manualPollingTimer = true
+        Fixture.discoveredClaudeService = Fixture.service
+        Fixture.keychain = Fixture.claudeLogin("expired-for-poll", expired: true)
+        try Foundation.FileManager.default.createDirectory(at: Fixture.oauthDirectory, withIntermediateDirectories: true)
+        Fixture.response = .heldRenewed
+        defer { Fixture.releaseRefresh() }
+        let provider = Provider$Claude()
+
+        try expect(Provider$Claude.isPollingEnabled, "Polling should be enabled for existing installations")
+        let store = UsageStore(providers: [.claude: provider], discovery: Discovery$Real())
+        store.setClaudePollingEnabled(false)
+        let restarted = UsageStore(providers: [.claude: provider], discovery: Discovery$Real())
+        restarted.start()
+        restarted.refreshAll()
+        restarted.refreshStale()
+        Fixture.pollingTick?()
+        if let account = restarted.account(for: id) { _ = await provider.fetch(account) }
+        try expect(try currentUsageColumn(restarted, id: id).status == .paused
+                   && Fixture.refreshCalls == 0 && Fixture.usageCalls == 0,
+                   "Disabled polling reached the usage or OAuth endpoint")
+
+        restarted.setClaudePollingEnabled(true)
+        for _ in 0..<400 {
+            if Fixture.refreshCalls > 0 { break }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        try expect(Fixture.refreshCalls == 1 && Fixture.usageCalls == 0
+                   && Fixture.claudeRefreshHeaders["Accept-Language"] == "*"
+                   && Fixture.claudeRefreshHeaders["User-Agent"] == "Notchlimits",
+                   "The resumed refresh sent extra metadata or did not start")
+        restarted.setClaudePollingEnabled(false)
+        Fixture.releaseRefresh()
+        for _ in 0..<400 {
+            if AuthStorage$Claude.parse(Fixture.keychain)?.refreshToken == "synthetic-rotated" { break }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        try expect(AuthStorage$Claude.parse(Fixture.keychain)?.refreshToken == "synthetic-rotated"
+                   && Fixture.usageCalls == 0, "Pausing lost a rotated token or sent a follow-up usage request")
+
+        restarted.setClaudePollingEnabled(true)
+        for _ in 0..<400 {
+            if Fixture.usageCalls > 0 { break }
+            Fixture.pollingTick?()
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        try await waitForUsage(restarted, id: id, value: 12)
+        try expect(Fixture.refreshCalls == 1 && Fixture.usageCalls == 1
+                   && Fixture.claudeUsageHeaders["Accept-Language"] == "*"
+                   && Fixture.claudeUsageHeaders["User-Agent"]?.hasPrefix("claude-code/") == true
+                   && Fixture.claudeUsageHeaders["Authorization"]?.hasPrefix("Bearer ") == true,
+                   "Resuming did not fetch once with the expected usage headers")
     }
 
     @MainActor

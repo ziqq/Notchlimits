@@ -23,6 +23,7 @@
 "column.updating" = "actualizando…";
 "column.stale" = "datos de %@";
 "column.usageUnavailable" = "Uso no disponible";
+"column.pollingPaused" = "Consulta en pausa";
 "column.reauth" = "Reautenticar";
 "column.reauth.help" = "Abrir Terminal y volver a iniciar sesión en esta cuenta. La app en ejecución no se toca.";
 
@@ -73,6 +74,7 @@
 "menu.loginItem" = "Abrir al iniciar sesión";
 "menu.switchCLI" = "Cambiar CLI";
 "menu.switchCLI.help" = "Cambiar también Claude Code. Abre una nueva terminal tras el primer cambio. Las sesiones CLI abiertas conservan su cuenta.";
+"menu.claudePolling" = "Consultar límites de Claude";
 "menu.about" = "Acerca de Notchlimits";
 "menu.quit" = "Salir de Notchlimits";
 "menu.telemetry" = "Mostrar telemetría";

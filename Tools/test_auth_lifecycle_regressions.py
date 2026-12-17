@@ -362,6 +362,9 @@ class AuthenticationLifecycleRegressions(unittest.TestCase):
     def test_returning_profile_rechecks_a_failed_poll_even_with_fresh_cache(self):
         self.check_scenario("usage-unavailable-failure")
 
+    def test_claude_polling_privacy_and_pausing_during_refresh(self):
+        self.check_scenario("claude-polling-privacy")
+
     def test_returning_profile_preserves_its_rate_limit_backoff(self):
         self.check_scenario("usage-unavailable-backoff")
 

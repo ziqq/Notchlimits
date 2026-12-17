@@ -23,6 +23,7 @@
 "column.updating" = "更新中…";
 "column.stale" = "%@的資料";
 "column.usageUnavailable" = "暫無用量資料";
+"column.pollingPaused" = "輪詢已暫停";
 "column.reauth" = "重新認證";
 "column.reauth.help" = "打開終端機並重新登入此帳號。正在執行的 App 不受影響。";
 
@@ -73,6 +74,7 @@
 "menu.loginItem" = "登入時啟動";
 "menu.switchCLI" = "切換CLI";
 "menu.switchCLI.help" = "同時切換Claude Code。首次切換後請開啟新終端機。執行中的CLI工作階段保留原帳號。";
+"menu.claudePolling" = "輪詢 Claude 用量限制";
 "menu.about" = "關於 Notchlimits";
 "menu.quit" = "結束 Notchlimits";
 "menu.telemetry" = "顯示遙測";

@@ -24,7 +24,7 @@ ORDER = [
         "window.generic", "window.monthTotal", "window.monthCode", "format.percent",
     ]),
     ("Колонка", [
-        "column.updating", "column.stale", "column.usageUnavailable",
+        "column.updating", "column.stale", "column.usageUnavailable", "column.pollingPaused",
         "column.reauth", "column.reauth.help",
     ]),
     ("Панель", [
@@ -45,7 +45,7 @@ ORDER = [
         "menu.refresh", "menu.addClaude", "menu.addCodex", "menu.hideColumn",
         "menu.noColumns", "menu.renameColumn", "menu.removeColumn", "menu.showHidden",
         "menu.hotKey", "menu.hotKey.change", "menu.hotKey.standard", "menu.hotKey.disable",
-        "menu.loginItem", "menu.switchCLI", "menu.switchCLI.help", "menu.about", "menu.quit", "menu.telemetry", "menu.settings",
+        "menu.loginItem", "menu.switchCLI", "menu.switchCLI.help", "menu.claudePolling", "menu.about", "menu.quit", "menu.telemetry", "menu.settings",
     ]),
     ("Удаление аккаунта", [
         "remove.title", "remove.body", "remove.delete", "remove.failed.title", "remove.busy",
@@ -1494,6 +1494,25 @@ _TELEMETRY = {
 }
 for _lang, _text in _TELEMETRY.items():
     T[_lang]["menu.telemetry"] = _text
+
+_CLAUDE_POLLING = {
+    "en": ("Poll Claude limits", "Polling paused"),
+    "ru": ("Опрос лимитов Claude", "Опрос приостановлен"),
+    "uk": ("Опитування лімітів Claude", "Опитування призупинено"),
+    "de": ("Claude-Limits abrufen", "Abruf pausiert"),
+    "es": ("Consultar límites de Claude", "Consulta en pausa"),
+    "fr": ("Actualiser les limites Claude", "Actualisation en pause"),
+    "it": ("Controlla i limiti di Claude", "Controllo in pausa"),
+    "pl": ("Sprawdzaj limity Claude", "Sprawdzanie wstrzymane"),
+    "pt-BR": ("Consultar limites do Claude", "Consulta pausada"),
+    "tr": ("Claude limitlerini sorgula", "Sorgulama duraklatıldı"),
+    "ja": ("Claudeの利用上限を取得", "取得を一時停止中"),
+    "ko": ("Claude 한도 확인", "확인 일시 중지됨"),
+    "zh-Hans": ("轮询 Claude 用量限制", "轮询已暂停"),
+    "zh-Hant": ("輪詢 Claude 用量限制", "輪詢已暫停"),
+}
+for _lang, _values in _CLAUDE_POLLING.items():
+    T[_lang].update(zip(("menu.claudePolling", "column.pollingPaused"), _values))
 
 _SETTINGS = {
     "en": "Settings", "ru": "Настройки", "uk": "Налаштування",

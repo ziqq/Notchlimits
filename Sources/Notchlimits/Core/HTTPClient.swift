@@ -30,8 +30,9 @@ struct HTTPClient {
     }
 
     /// GET с одним ретраем на сетевую ошибку или 5xx.
-    func get(_ url: URL, headers: [String: String]) async -> Result<Response, Failure> {
-        await send("GET", url, headers: headers, body: nil)
+    func get(_ url: URL, headers: [String: String],
+             shouldSend: () -> Bool = { true }) async -> Result<Response, Failure> {
+        await send("GET", url, headers: headers, body: nil, shouldSend: shouldSend)
     }
 
     /// POST с телом JSON. Ретрай тот же, что у GET: обновление токена
@@ -39,17 +40,17 @@ struct HTTPClient {
     /// означают, что ответа не было. `retry: false` — для одноразовых токенов,
     /// где повтор после потерянного ответа хуже, чем пропущенный цикл.
     func post(_ url: URL, headers: [String: String], json: [String: Any],
-              retry: Bool = true) async -> Result<Response, Failure> {
+              retry: Bool = true, shouldSend: () -> Bool = { true }) async -> Result<Response, Failure> {
         guard let body = try? JSONSerialization.data(withJSONObject: json) else {
             return .failure(.transport(L.t("error.network")))
         }
         var merged = headers
         merged["Content-Type"] = "application/json"
-        return await send("POST", url, headers: merged, body: body, attempts: retry ? 2 : 1)
+        return await send("POST", url, headers: merged, body: body, attempts: retry ? 2 : 1, shouldSend: shouldSend)
     }
 
     private func send(_ method: String, _ url: URL, headers: [String: String],
-                      body: Data?, attempts: Int = 2) async -> Result<Response, Failure> {
+                      body: Data?, attempts: Int = 2, shouldSend: () -> Bool) async -> Result<Response, Failure> {
         var lastError = L.t("error.unreachable")
         for attempt in 0..<attempts {
             if attempt > 0 { try? await Task.sleep(nanoseconds: 800_000_000) }
@@ -59,6 +60,7 @@ struct HTTPClient {
                 request.httpBody = body
                 for (key, value) in headers { request.setValue(value, forHTTPHeaderField: key) }
 
+                guard shouldSend() else { break }
                 let (data, response) = try await session.data(for: request)
                 guard let http = response as? HTTPURLResponse else {
                     lastError = L.t("error.noHTTP")

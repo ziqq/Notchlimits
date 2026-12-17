@@ -131,6 +131,8 @@ private enum Fixture {
     static var releaseRefreshReply = false
     static var holdFirstUsage = false
     static var usageCalls = 0
+    static var claudeUsageHeaders: [String: String] = [:]
+    static var claudeRefreshHeaders: [String: String] = [:]
     static var usageCompletions = 0
     static var releaseFirstUsage = false
     static var pauseProfileSnapshot = false
@@ -840,7 +842,9 @@ struct HTTPClient {
     enum Failure: Error { case transport(String) }
 
     func post(_ url: URL, headers: [String: String], json: [String: Any],
-              retry: Bool = true) async -> Result<Response, Failure> {
+              retry: Bool = true, shouldSend: () -> Bool = { true }) async -> Result<Response, Failure> {
+        guard shouldSend() else { return .failure(.transport("polling paused")) }
+        if url.host == "platform.claude.com" { Fixture.claudeRefreshHeaders = headers }
         // Freeze this response before announcing the request to concurrent tests.
         let response = Fixture.response
         Fixture.allowHTTPRetry = retry
@@ -905,8 +909,11 @@ struct HTTPClient {
         return .success(Response(status: 200, data: data, retryAfter: nil))
     }
 
-    func get(_ url: URL, headers: [String: String]) async -> Result<Response, Failure> {
+    func get(_ url: URL, headers: [String: String],
+             shouldSend: () -> Bool = { true }) async -> Result<Response, Failure> {
+        guard shouldSend() else { return .failure(.transport("polling paused")) }
         Fixture.lock.lock()
+        if url.host == "api.anthropic.com" { Fixture.claudeUsageHeaders = headers }
         Fixture.usageCalls += 1
         let first = Fixture.usageCalls == 1
         let hold = Fixture.holdFirstUsage && first

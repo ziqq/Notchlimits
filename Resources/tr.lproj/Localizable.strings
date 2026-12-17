@@ -23,6 +23,7 @@
 "column.updating" = "yenileniyor…";
 "column.stale" = "%@ verisi";
 "column.usageUnavailable" = "Kullanım bilgisi yok";
+"column.pollingPaused" = "Sorgulama duraklatıldı";
 "column.reauth" = "Yeniden giriş";
 "column.reauth.help" = "Terminal'i aç ve bu hesaba yeniden giriş yap. Çalışan uygulamaya dokunulmaz.";
 
@@ -73,6 +74,7 @@
 "menu.loginItem" = "Girişte başlat";
 "menu.switchCLI" = "CLI değiştir";
 "menu.switchCLI.help" = "Claude Code hesabını da değiştir. İlk geçişten sonra yeni bir terminal açın. Çalışan CLI oturumları hesaplarını korur.";
+"menu.claudePolling" = "Claude limitlerini sorgula";
 "menu.about" = "Notchlimits hakkında";
 "menu.quit" = "Notchlimits’ten çık";
 "menu.telemetry" = "Telemetriyi göster";

@@ -126,7 +126,7 @@ struct KimiProvider: UsageProvider {
             return LimitWindow(key: key, title: L.t(title), utilization: window.usedRatio * 100,
                                resetsAt: window.resetAt.flatMap(Format.iso8601))
         }
-        guard !windows.isEmpty else { return .failure(L.t("error.parse")) }
+        guard !windows.isEmpty || quota.usages.isEmpty else { return .failure(L.t("error.parse")) }
         return .success(UsageSnapshot(windows: windows))
     }
 

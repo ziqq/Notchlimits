@@ -57,8 +57,8 @@ else:
     else:
         print(json.dumps({"status": "noBillingData" if scenario == "no-billing-data" else "ok",
                           "plan": "Free", "period": None,
-                          "usedPercent": None if scenario == "without-percent" else 34.5,
-                          "resetsAt": reset, "payAsYouGo": {"mode": "off"}, "partialFailure": None}, indent=2))
+                          "usedPercent": None if scenario in ("without-percent", "empty") else 34.5,
+                          "resetsAt": None if scenario == "empty" else reset, "payAsYouGo": {"mode": "off"}, "partialFailure": None}, indent=2))
 """
 
 
@@ -70,14 +70,14 @@ class GrokUsageRegressions(unittest.TestCase):
         cls.addClassCleanup(build.cleanup)
         cls.executable = compile_fixture(build.name, "GrokUsage", [
             "Model/Models.swift", "Model/Account.swift", "Core/Localization.swift",
-            "Core/UsageProcess.swift", "UI/Theme.swift", "Providers/GrokProvider.swift",
+            "Core/UsageProcess.swift", "UI/Theme.swift", "Providers/GrokProvider.swift", "Providers/KimiProvider.swift",
         ])
         cls.cli = pathlib.Path(build.name) / "grok"
         cls.cli.write_text(f"#!{sys.executable}\n" + CLI)
         cls.cli.chmod(0o700)
 
     def test_account_usage_across_cli_versions(self):
-        for scenario in ("unified", "legacy", "without-percent", "signed-out", "malformed", "no-billing-data", "legacy-error"):
+        for scenario in ("unified", "legacy", "without-percent", "empty", "signed-out", "malformed", "no-billing-data", "legacy-error"):
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as directory:
                 result = run_fixture(self.executable, scenario, directory, self.cli)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -86,3 +86,9 @@ class GrokUsageRegressions(unittest.TestCase):
                     self.assertFalse(marker.exists())
                 else:
                     self.assertFalse(pathlib.Path(marker.read_text()).parent.exists())
+
+
+    def test_kimi_accepts_an_empty_quota(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = run_fixture(self.executable, "kimi", directory)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

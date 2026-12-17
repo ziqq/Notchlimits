@@ -37,6 +37,7 @@ enum ColumnStatus: Equatable {
     case ok
     /// Идёт первая загрузка, данных ещё нет.
     case loading
+    case paused
     /// Владелец профиля временно не подтверждён.
     case unavailable
     /// HTTP 429 — ждём до указанного момента, это не ошибка.

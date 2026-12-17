@@ -6,6 +6,7 @@ enum AuthStorage$Codex {
 }
 
 enum BinaryLocator {
+    static func kimi() -> URL? { nil }
     static func grok() -> URL? { URL(fileURLWithPath: CommandLine.arguments[3]) }
 }
 
@@ -13,6 +14,10 @@ enum BinaryLocator {
 enum GrokUsage {
     static func main() async {
         let scenario = CommandLine.arguments[1]
+        if scenario == "kimi" {
+            checkKimiQuota()
+            return
+        }
         let fixture = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)
         let auth = fixture.appendingPathComponent("selected-auth.json")
         setenv("NOTCHLIMITS_GROK_FIXTURE", scenario, 1)
@@ -31,6 +36,8 @@ enum GrokUsage {
                 && usage.windows.first?.utilization == 41 && usage.windows.first?.resetsAt == expectedReset
         case ("without-percent", .success(let usage)):
             passed = usage.subtitle == "Free" && usage.windows.isEmpty && usage.stats.map(\.key) == ["period"]
+        case ("empty", .success(let usage)):
+            passed = usage.subtitle == "Free" && usage.windows.isEmpty && usage.stats.isEmpty
         case ("signed-out", .reauth(let message)):
             passed = message == L.t("column.reauth")
         case ("malformed", .failure(let message)):
@@ -44,6 +51,22 @@ enum GrokUsage {
         }
         if !passed {
             print("Unexpected Grok usage outcome for \(scenario): \(outcome)")
+            exit(1)
+        }
+    }
+
+    private static func checkKimiQuota() {
+        func parse(_ fields: String) -> FetchOutcome {
+            KimiProvider.parse(Data(fields.utf8))
+        }
+        guard case .success(let empty) = parse(#"{"code":0,"data":{"kind":"ok","quota":{"usages":{},"extraUsage":null}}}"#),
+              empty.windows.isEmpty,
+              case .success(let active) = parse(#"{"code":0,"data":{"kind":"ok","quota":{"usages":{"limit5h":{"usedRatio":0.8}}}}}"#),
+              active.windows.first?.utilization == 80,
+              case .reauth = parse(#"{"code":0,"data":{"kind":"error","status":401}}"#),
+              case .failure(let malformed) = parse(#"{"code":0,"data":{"kind":"ok","quota":{"usages":[]}}}"#),
+              malformed == L.t("error.parse") else {
+            print("Kimi failed to distinguish an empty quota from active, signed-out or malformed responses")
             exit(1)
         }
     }

@@ -43,7 +43,9 @@ enum OAuth$Claude {
             "scope": (scopes.isEmpty ? defaultScopes : scopes).joined(separator: " ")
         ]
 
-        switch await HTTPClient.shared.post(tokenURL, headers: ["Accept": "application/json"], json: body, retry: false) {
+        let headers = ["Accept": "application/json", "Accept-Language": "*", "User-Agent": "Notchlimits"]
+        switch await HTTPClient.shared.post(tokenURL, headers: headers, json: body, retry: false,
+                                            shouldSend: { Provider$Claude.isPollingEnabled }) {
         case .failure:
             return .unavailable
         case .success(let response):

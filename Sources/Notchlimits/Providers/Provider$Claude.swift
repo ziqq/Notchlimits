@@ -6,6 +6,10 @@ import CryptoKit
 /// Токен читается из Keychain и держится только в памяти — до `expiresAt`
 /// или до первого 401. Продление сохраняем только поверх того же входа.
 actor Provider$Claude: UsageProvider {
+    nonisolated static var isPollingEnabled: Bool {
+        get { UserDefaults.standard.object(forKey: "claudeUsagePolling") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "claudeUsagePolling") }
+    }
 
     private struct CachedToken {
         let value: String
@@ -135,6 +139,7 @@ actor Provider$Claude: UsageProvider {
     }
 
     func fetchValidated(_ account: DiscoveredAccount) async -> UsageFetchResult {
+        guard Self.isPollingEnabled else { return UsageFetchResult(outcome: .superseded) }
         guard case .claudeKeychain(let service, let configDir) = account.source else {
             return UsageFetchResult(outcome: .failure(L.t("error.unknownSource")))
         }
@@ -194,10 +199,11 @@ actor Provider$Claude: UsageProvider {
             "anthropic-beta": "oauth-2025-04-20",
             // Без «родного» User-Agent эндпоинт заметно чаще отвечает 429.
             "User-Agent": Self.userAgent(),
-            "Accept": "application/json"
+            "Accept": "application/json",
+            "Accept-Language": "*"
         ]
 
-        let response = await HTTPClient.shared.get(endpoint, headers: headers)
+        let response = await HTTPClient.shared.get(endpoint, headers: headers, shouldSend: { Self.isPollingEnabled })
         // A late usage response belongs to the exact login that sent it. The
         // replacement may reuse its access token with a different refresh token.
         guard isCurrent(service, generation: generation, origin: origin) else {
