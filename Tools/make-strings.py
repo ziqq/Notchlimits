@@ -24,7 +24,7 @@ ORDER = [
         "window.generic", "window.monthTotal", "window.monthCode", "format.percent",
     ]),
     ("Колонка", [
-        "column.updating", "column.stale", "column.usageUnavailable", "column.pollingPaused",
+        "column.updating", "column.stale", "column.usageUnavailable",
         "column.reauth", "column.reauth.help",
     ]),
     ("Панель", [
@@ -45,7 +45,7 @@ ORDER = [
         "menu.refresh", "menu.addClaude", "menu.addCodex", "menu.hideColumn",
         "menu.noColumns", "menu.renameColumn", "menu.removeColumn", "menu.showHidden",
         "menu.hotKey", "menu.hotKey.change", "menu.hotKey.standard", "menu.hotKey.disable",
-        "menu.loginItem", "menu.switchCLI", "menu.switchCLI.help", "menu.claudePolling", "menu.codexPolling", "menu.cliTelemetry", "menu.about", "menu.quit", "menu.telemetry", "menu.settings",
+        "menu.loginItem", "menu.switchCLI", "menu.switchCLI.help", "menu.cliTelemetry", "menu.about", "menu.quit", "menu.telemetry", "menu.settings",
     ]),
     ("Удаление аккаунта", [
         "remove.title", "remove.body", "remove.delete", "remove.failed.title", "remove.busy",
@@ -1495,43 +1495,24 @@ _TELEMETRY = {
 for _lang, _text in _TELEMETRY.items():
     T[_lang]["menu.telemetry"] = _text
 
-_CLAUDE_POLLING = {
-    "en": ("Poll Claude limits", "Polling paused"),
-    "ru": ("Опрос лимитов Claude", "Опрос приостановлен"),
-    "uk": ("Опитування лімітів Claude", "Опитування призупинено"),
-    "de": ("Claude-Limits abrufen", "Abruf pausiert"),
-    "es": ("Consultar límites de Claude", "Consulta en pausa"),
-    "fr": ("Actualiser les limites Claude", "Actualisation en pause"),
-    "it": ("Controlla i limiti di Claude", "Controllo in pausa"),
-    "pl": ("Sprawdzaj limity Claude", "Sprawdzanie wstrzymane"),
-    "pt-BR": ("Consultar limites do Claude", "Consulta pausada"),
-    "tr": ("Claude limitlerini sorgula", "Sorgulama duraklatıldı"),
-    "ja": ("Claudeの利用上限を取得", "取得を一時停止中"),
-    "ko": ("Claude 한도 확인", "확인 일시 중지됨"),
-    "zh-Hans": ("轮询 Claude 用量限制", "轮询已暂停"),
-    "zh-Hant": ("輪詢 Claude 用量限制", "輪詢已暫停"),
+_CLI_TELEMETRY = {
+    "en": "Allow optional Kimi and Grok telemetry",
+    "ru": "Разрешить необязательную телеметрию Kimi и Grok",
+    "uk": "Дозволити необов’язкову телеметрію Kimi та Grok",
+    "de": "Optionale Telemetrie für Kimi und Grok zulassen",
+    "es": "Permitir telemetría opcional de Kimi y Grok",
+    "fr": "Autoriser la télémétrie facultative de Kimi et Grok",
+    "it": "Consenti la telemetria facoltativa di Kimi e Grok",
+    "pl": "Zezwalaj na opcjonalną telemetrię Kimi i Grok",
+    "pt-BR": "Permitir telemetria opcional do Kimi e Grok",
+    "tr": "İsteğe bağlı Kimi ve Grok telemetrisine izin ver",
+    "ja": "KimiとGrokの任意テレメトリーを許可",
+    "ko": "Kimi와 Grok의 선택적 텔레메트리 허용",
+    "zh-Hans": "允许 Kimi 和 Grok 的可选遥测",
+    "zh-Hant": "允許 Kimi 和 Grok 的選用遙測",
 }
-for _lang, _values in _CLAUDE_POLLING.items():
-    T[_lang].update(zip(("menu.claudePolling", "column.pollingPaused"), _values))
-
-_CLI_POLLING_PRIVACY = {
-    "en": ("Poll Codex limits", "Allow optional Kimi and Grok telemetry"),
-    "ru": ("Опрос лимитов Codex", "Разрешить необязательную телеметрию Kimi и Grok"),
-    "uk": ("Опитування лімітів Codex", "Дозволити необов’язкову телеметрію Kimi та Grok"),
-    "de": ("Codex-Limits abrufen", "Optionale Telemetrie für Kimi und Grok zulassen"),
-    "es": ("Consultar límites de Codex", "Permitir telemetría opcional de Kimi y Grok"),
-    "fr": ("Actualiser les limites Codex", "Autoriser la télémétrie facultative de Kimi et Grok"),
-    "it": ("Controlla i limiti di Codex", "Consenti la telemetria facoltativa di Kimi e Grok"),
-    "pl": ("Sprawdzaj limity Codex", "Zezwalaj na opcjonalną telemetrię Kimi i Grok"),
-    "pt-BR": ("Consultar limites do Codex", "Permitir telemetria opcional do Kimi e Grok"),
-    "tr": ("Codex limitlerini sorgula", "İsteğe bağlı Kimi ve Grok telemetrisine izin ver"),
-    "ja": ("Codexの利用上限を取得", "KimiとGrokの任意テレメトリーを許可"),
-    "ko": ("Codex 한도 확인", "Kimi와 Grok의 선택적 텔레메트리 허용"),
-    "zh-Hans": ("轮询 Codex 用量限制", "允许 Kimi 和 Grok 的可选遥测"),
-    "zh-Hant": ("輪詢 Codex 用量限制", "允許 Kimi 和 Grok 的選用遙測"),
-}
-for _lang, _values in _CLI_POLLING_PRIVACY.items():
-    T[_lang].update(zip(("menu.codexPolling", "menu.cliTelemetry"), _values))
+for _lang, _text in _CLI_TELEMETRY.items():
+    T[_lang]["menu.cliTelemetry"] = _text
 
 _SETTINGS = {
     "en": "Settings", "ru": "Настройки", "uk": "Налаштування",

@@ -23,7 +23,6 @@
 "column.updating" = "更新中…";
 "column.stale" = "%@のデータ";
 "column.usageUnavailable" = "使用量を取得できません";
-"column.pollingPaused" = "取得を一時停止中";
 "column.reauth" = "再認証";
 "column.reauth.help" = "ターミナルを開いてこのアカウントに再ログインします。実行中のアプリには影響しません。";
 
@@ -74,8 +73,6 @@
 "menu.loginItem" = "ログイン時に起動";
 "menu.switchCLI" = "CLIを切り替える";
 "menu.switchCLI.help" = "Claude Codeも切り替えます。初回切替後に新しいターミナルを開いてください。実行中のCLIセッションは元のアカウントを維持します。";
-"menu.claudePolling" = "Claudeの利用上限を取得";
-"menu.codexPolling" = "Codexの利用上限を取得";
 "menu.cliTelemetry" = "KimiとGrokの任意テレメトリーを許可";
 "menu.about" = "Notchlimits について";
 "menu.quit" = "Notchlimitsを終了";

@@ -184,9 +184,6 @@ final class UsageStore: ObservableObject {
                     runtime[account.id]?.recheckAfterUnavailable = false
                     if runtime[account.id]?.backoffStep == 0 { runtime[account.id]?.nextDue = now }
                 }
-                if existing.status == .paused {
-                    existing.status = existing.updatedAt == nil ? .loading : .ok
-                }
                 existing.isActive = account.isActive
                 next.append(existing)
             } else {
@@ -211,9 +208,6 @@ final class UsageStore: ObservableObject {
                                               loginID: loginID)
             }
         }
-        for index in next.indices where !pollingIsEnabled(for: next[index].provider) {
-            next[index].status = .paused
-        }
         // Забываем расписание исчезнувших профилей.
         let ids = Set(found.map(\.id))
         runtime = runtime.filter { ids.contains($0.key) }
@@ -224,39 +218,13 @@ final class UsageStore: ObservableObject {
         }
     }
 
-    func setPollingEnabled(_ enabled: Bool, for provider: Provider) {
-        switch provider {
-        case .claude: Provider$Claude.isPollingEnabled = enabled
-        case .codex: Provider$Codex.isPollingEnabled = enabled
-        default: return
-        }
-        rediscover(force: true)
-        if enabled {
-            let now = Date()
-            for account in accounts where account.provider == provider {
-                guard let state = runtime[account.id], state.backoffStep == 0 else { continue }
-                runtime[account.id]?.nextDue = now
-            }
-            pump()
-        }
-    }
-
-    private func pollingIsEnabled(for provider: Provider) -> Bool {
-        switch provider {
-        case .claude: return Provider$Claude.isPollingEnabled
-        case .codex: return Provider$Codex.isPollingEnabled
-        default: return true
-        }
-    }
-
     // MARK: - Планировщик
 
     private func pump() {
         rediscover()
         let now = Date()
         for account in accounts where accountIsAvailable(account.id) {
-            guard pollingIsEnabled(for: account.provider),
-                  !cliRemovalPreparations.contains(account.id), cliPolls[account.id] == nil,
+            guard !cliRemovalPreparations.contains(account.id), cliPolls[account.id] == nil,
                   var state = runtime[account.id], !state.inFlight, state.nextDue <= now else { continue }
             state.inFlight = true
             runtime[account.id] = state
@@ -273,7 +241,7 @@ final class UsageStore: ObservableObject {
     /// Принудительное обновление (кнопка / пункт меню).
     func refreshAll(force: Bool = true) {
         let now = Date()
-        for account in accounts where pollingIsEnabled(for: account.provider) {
+        for account in accounts {
             guard var state = runtime[account.id] else { continue }
             if force { state.backoffStep = 0 }
             state.nextDue = now
@@ -286,7 +254,7 @@ final class UsageStore: ObservableObject {
     func refreshStale() {
         rediscover(force: true)   // свежий состав и подсветка активного на открытии
         let now = Date()
-        for account in accounts where accountIsAvailable(account.id) && pollingIsEnabled(for: account.provider) {
+        for account in accounts where accountIsAvailable(account.id) {
             guard var state = runtime[account.id], !state.inFlight else { continue }
             let column = columns.first(where: { $0.id == account.id })
             let lastSuccess = state.lastSuccessfulPoll ?? column?.updatedAt ?? cache.load(id: account.id)?.updatedAt
@@ -486,13 +454,13 @@ final class UsageStore: ObservableObject {
     }
 
     private func fetch(_ account: DiscoveredAccount, generation: UUID) async {
-        guard canPublishPoll(account, generation: generation) else { return }
+        guard canPublishPoll(account.id, generation: generation) else { return }
         guard let provider = providers[account.provider] else {
             finish(account.id, generation: generation, outcome: .failure(L.t("error.noProvider")))
             return
         }
         let result = await provider.fetchValidated(account)
-        guard canPublishPoll(account, generation: generation) else { return }
+        guard canPublishPoll(account.id, generation: generation) else { return }
         if let isCurrent = result.isCurrent {
             do {
                 let verified: Bool?
@@ -544,10 +512,9 @@ final class UsageStore: ObservableObject {
         finish(account.id, generation: generation, outcome: result.outcome)
     }
 
-    private func canPublishPoll(_ account: DiscoveredAccount, generation: UUID) -> Bool {
-        let id = account.id
+    private func canPublishPoll(_ id: String, generation: UUID) -> Bool {
         guard runtime[id]?.generation == generation else { return false }
-        guard accountIsAvailable(id), pollingIsEnabled(for: account.provider) else {
+        guard accountIsAvailable(id) else {
             runtime[id]?.inFlight = false
             return false
         }

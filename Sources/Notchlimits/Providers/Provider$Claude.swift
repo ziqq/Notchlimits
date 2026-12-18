@@ -6,11 +6,6 @@ import CryptoKit
 /// Токен читается из Keychain и держится только в памяти — до `expiresAt`
 /// или до первого 401. Продление сохраняем только поверх того же входа.
 actor Provider$Claude: UsageProvider {
-    nonisolated static var isPollingEnabled: Bool {
-        get { UserDefaults.standard.object(forKey: "claudeUsagePolling") as? Bool ?? true }
-        set { UserDefaults.standard.set(newValue, forKey: "claudeUsagePolling") }
-    }
-
     private struct CachedToken {
         let value: String
         let expiresAt: Date?
@@ -139,7 +134,6 @@ actor Provider$Claude: UsageProvider {
     }
 
     func fetchValidated(_ account: DiscoveredAccount) async -> UsageFetchResult {
-        guard Self.isPollingEnabled else { return UsageFetchResult(outcome: .superseded) }
         guard case .claudeKeychain(let service, let configDir) = account.source else {
             return UsageFetchResult(outcome: .failure(L.t("error.unknownSource")))
         }
@@ -203,7 +197,7 @@ actor Provider$Claude: UsageProvider {
             "Accept-Language": "*"
         ]
 
-        let response = await HTTPClient.shared.get(endpoint, headers: headers, shouldSend: { Self.isPollingEnabled })
+        let response = await HTTPClient.shared.get(endpoint, headers: headers)
         // A late usage response belongs to the exact login that sent it. The
         // replacement may reuse its access token with a different refresh token.
         guard isCurrent(service, generation: generation, origin: origin) else {
@@ -216,8 +210,6 @@ actor Provider$Claude: UsageProvider {
             return checked(.superseded)
         }
         switch response {
-        case .failure(.notSent):
-            return checked(.superseded)
         case .failure(.transport(let message)):
             return checked(.failure(message))
 

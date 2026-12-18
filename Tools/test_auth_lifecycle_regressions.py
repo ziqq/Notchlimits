@@ -362,15 +362,11 @@ class AuthenticationLifecycleRegressions(unittest.TestCase):
     def test_returning_profile_rechecks_a_failed_poll_even_with_fresh_cache(self):
         self.check_scenario("usage-unavailable-failure")
 
-    def test_codex_polling_privacy_and_pausing_around_refresh(self):
-        for phase in ("before-send", "in-flight", "resume-after-denied-get"):
-            with self.subTest(phase=phase):
-                self.check_scenario(f"codex-polling-privacy:{phase}")
+    def test_codex_polling_ignores_the_old_pause_preference_with_private_headers(self):
+        self.check_scenario("polling-privacy:codex")
 
-    def test_claude_polling_privacy_and_pausing_during_refresh(self):
-        for phase in ("in-flight", "resume-after-denied-get"):
-            with self.subTest(phase=phase):
-                self.check_scenario(f"claude-polling-privacy:{phase}")
+    def test_claude_polling_ignores_the_old_pause_preference_with_private_headers(self):
+        self.check_scenario("polling-privacy:claude")
 
     def test_returning_profile_preserves_its_rate_limit_backoff(self):
         self.check_scenario("usage-unavailable-backoff")

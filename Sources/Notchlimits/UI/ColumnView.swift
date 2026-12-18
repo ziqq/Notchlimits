@@ -125,7 +125,6 @@ struct ColumnView: View {
         case .reauth(let message): return (message, Theme.yellow.opacity(0.9))
         case .failed(let message): return (message, Theme.red.opacity(0.9))
         case .unavailable: return (L.t("column.usageUnavailable"), Theme.tertiary)
-        case .paused: return (L.t("column.pollingPaused"), Theme.tertiary)
         case .ok, .loading, .waiting: return nil
         }
     }

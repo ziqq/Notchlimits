@@ -23,7 +23,6 @@
 "column.updating" = "aggiornamento…";
 "column.stale" = "dati di %@";
 "column.usageUnavailable" = "Utilizzo non disponibile";
-"column.pollingPaused" = "Controllo in pausa";
 "column.reauth" = "Riautentica";
 "column.reauth.help" = "Apri Terminale e accedi di nuovo a questo account. L'app in esecuzione non viene toccata.";
 
@@ -74,8 +73,6 @@
 "menu.loginItem" = "Avvia all’accesso";
 "menu.switchCLI" = "Cambia CLI";
 "menu.switchCLI.help" = "Cambia anche Claude Code. Apri un nuovo terminale dopo il primo cambio. Le sessioni CLI attive mantengono il proprio account.";
-"menu.claudePolling" = "Controlla i limiti di Claude";
-"menu.codexPolling" = "Controlla i limiti di Codex";
 "menu.cliTelemetry" = "Consenti la telemetria facoltativa di Kimi e Grok";
 "menu.about" = "Informazioni su Notchlimits";
 "menu.quit" = "Esci da Notchlimits";

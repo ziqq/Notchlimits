@@ -71,8 +71,7 @@ enum Lifecycle$Authentication {
             case "usage-panel-swap-busy": try await openPanelDuringCodexRead()
             case "usage-unavailable-reauth": try await hideUnavailableRelogin()
             case "usage-unavailable-failure": try await hideUnavailableRelogin(warm: true)
-            case "claude-polling-privacy": try await claudePollingPrivacy(resumeDuringPoll: parts[1] == "resume-after-denied-get")
-            case "codex-polling-privacy": try await codexPollingPrivacy(phase: parts[1])
+            case "polling-privacy": try await pollingPrivacy(codex: parts[1] == "codex")
             case "usage-unavailable-backoff": try await preserveUsageBackoff()
             case "usage-claude-inventory-outage": try await preserveManagedClaudeUsage()
             case "usage-cli-file-outage": try preserveCLIUsage()
@@ -610,156 +609,54 @@ enum Lifecycle$Authentication {
     }
 
     @MainActor
-    private static func claudePollingPrivacy(resumeDuringPoll: Bool) async throws {
-        let id = "claude:" + Fixture.service
-        Fixture.manualPollingTimer = true
-        Fixture.discoveredClaudeService = Fixture.service
-        Fixture.keychain = Fixture.claudeLogin("expired-for-poll", expired: true)
-        try Foundation.FileManager.default.createDirectory(at: Fixture.oauthDirectory, withIntermediateDirectories: true)
-        Fixture.response = .heldRenewed
-        defer { Fixture.releaseRefresh() }
-        let provider = Provider$Claude()
-        let probe = UsageCompletionProbe(provider)
-
-        try expect(Provider$Claude.isPollingEnabled, "Polling should be enabled for existing installations")
-        let store = UsageStore(providers: [.claude: provider], discovery: Discovery$Real())
-        store.setPollingEnabled(false, for: .claude)
-        let restarted = UsageStore(providers: [.claude: probe], discovery: Discovery$Real())
-        restarted.start()
-        restarted.refreshAll()
-        restarted.refreshStale()
-        Fixture.pollingTick?()
-        if let account = restarted.account(for: id) { _ = await provider.fetch(account) }
-        try expect(try currentUsageColumn(restarted, id: id).status == .paused
-                   && Fixture.refreshCalls == 0 && Fixture.usageCalls == 0,
-                   "Disabled polling reached the usage or OAuth endpoint")
-
-        restarted.setPollingEnabled(true, for: .claude)
-        for _ in 0..<400 {
-            if Fixture.refreshCalls > 0 { break }
-            try await Task.sleep(nanoseconds: 5_000_000)
-        }
-        try expect(Fixture.refreshCalls == 1 && Fixture.usageCalls == 0
-                   && Fixture.claudeRefreshHeaders["Accept-Language"] == "*"
-                   && Fixture.claudeRefreshHeaders["User-Agent"] == "Notchlimits",
-                   "The resumed refresh sent extra metadata or did not start")
-        restarted.setPollingEnabled(false, for: .claude)
-        if resumeDuringPoll {
-            Fixture.onDeniedUsage = { restarted.setPollingEnabled(true, for: .claude) }
-        }
-        Fixture.releaseRefresh()
-        for _ in 0..<400 {
-            if await probe.completed == 1 { break }
-            try await Task.sleep(nanoseconds: 5_000_000)
-        }
-        Fixture.onDeniedUsage = nil
-        let completed = await probe.completed
-        try expect(completed == 1 && AuthStorage$Claude.parse(Fixture.keychain)?.refreshToken == "synthetic-rotated"
-                   && Fixture.usageCalls == 0, "Pausing lost a rotated token or sent a follow-up usage request")
-
-        if resumeDuringPoll {
-            try expect(Provider$Claude.isPollingEnabled, "The rejected GET did not trigger resumption")
-        } else {
-            restarted.setPollingEnabled(true, for: .claude)
-        }
-        for _ in 0..<400 {
-            if restarted.columns.first(where: { $0.id == id })?.windows.first?.utilization == 12 { break }
-            Fixture.pollingTick?()
-            try await Task.sleep(nanoseconds: 5_000_000)
-        }
-        try await waitForUsage(restarted, id: id, value: 12)
-        try expect(Fixture.refreshCalls == 1 && Fixture.usageCalls == 1
-                   && Fixture.claudeUsageHeaders["Accept-Language"] == "*"
-                   && Fixture.claudeUsageHeaders["User-Agent"]?.hasPrefix("claude-code/") == true
-                   && Fixture.claudeUsageHeaders["Authorization"]?.hasPrefix("Bearer ") == true,
-                   "Resuming did not fetch once with the expected usage headers")
-    }
-
-    @MainActor
-    private static func codexPollingPrivacy(phase: String) async throws {
-        let id = "codex:privacy"
+    private static func pollingPrivacy(codex: Bool) async throws {
+        let id: String
+        let kind: Provider
+        let provider: any UsageProvider
         let home = ProfileDirectories.codexRoot.appendingPathComponent("privacy")
-        Fixture.keychainExists = false
+        if codex {
+            id = "codex:privacy"
+            kind = .codex
+            provider = Provider$Codex()
+            UserDefaults.standard.set(false, forKey: "codexUsagePolling")
+            Fixture.keychainExists = false
+            try login(home, account: "privacy", mode: "file", expired: true)
+        } else {
+            id = "claude:" + Fixture.service
+            kind = .claude
+            provider = Provider$Claude()
+            UserDefaults.standard.set(false, forKey: "claudeUsagePolling")
+            Fixture.discoveredClaudeService = Fixture.service
+            Fixture.keychain = Fixture.claudeLogin("expired-for-poll", expired: true)
+            try Foundation.FileManager.default.createDirectory(at: Fixture.oauthDirectory, withIntermediateDirectories: true)
+        }
         Fixture.manualPollingTimer = true
-        try login(home, account: "privacy", mode: "file", expired: true)
-        let original = Renewal$Codex.refreshToken(home.appendingPathComponent("auth.json"))
-        let provider = Provider$Codex()
-        let probe = UsageCompletionProbe(provider)
-        let store = UsageStore(providers: [.codex: provider], discovery: Discovery$Real())
-        try expect(Provider$Codex.isPollingEnabled && original != nil, "Polling should be enabled for existing installations")
-        store.setPollingEnabled(false, for: .codex)
-        let restarted = UsageStore(providers: [.codex: probe], discovery: Discovery$Real())
-        restarted.start()
-        restarted.refreshAll()
-        restarted.refreshStale()
-        Fixture.pollingTick?()
-        guard let account = restarted.account(for: id) else { throw Failure(description: "Missing sleeping profile") }
-        _ = await provider.fetch(account)
-        _ = await Renewal$Codex.shared.renew(columnID: id, home: home, force: true)
-        try expect(try currentUsageColumn(restarted, id: id).status == .paused
-                   && Fixture.refreshCalls == 0 && Fixture.usageCalls == 0,
-                   "Disabled Codex polling started a usage request or OAuth renewal")
+        Fixture.holdFirstUsage = true
+        Fixture.releaseFirstUsage = true
+        let store = UsageStore(providers: [kind: provider], discovery: Discovery$Real())
+        store.start()
+        try await waitForUsage(store, id: id, value: 12)
+        try expect(Fixture.refreshCalls == 1 && Fixture.usageCalls == 1, "The scheduled poll should refresh and fetch once")
 
-        if phase == "before-send" {
-            Provider$Codex.isPollingEnabled = true
-            var pausedAtAdmission = false
-            Fixture.beforeDefaultsSynchronization = {
-                guard !(UserDefaults.standard.dictionary(forKey: "codexRefreshAttempts") ?? [:]).isEmpty else { return }
-                Fixture.beforeDefaultsSynchronization = nil
-                Provider$Codex.isPollingEnabled = false
-                pausedAtAdmission = true
-            }
-            _ = await Renewal$Codex.shared.renew(columnID: id, home: home, force: true)
-            try expect(pausedAtAdmission && Fixture.refreshCalls == 0
-                       && (UserDefaults.standard.dictionary(forKey: "codexRefreshAttempts") ?? [:]).isEmpty
-                       && Renewal$Codex.refreshToken(home.appendingPathComponent("auth.json")) == original,
-                       "Pausing before POST sent or quarantined an unspent grant")
-        } else {
-            Fixture.response = .heldRenewed
-            defer { Fixture.releaseRefresh() }
-            restarted.setPollingEnabled(true, for: .codex)
-            for _ in 0..<400 {
-                if Fixture.refreshCalls > 0 { break }
-                try await Task.sleep(nanoseconds: 5_000_000)
-            }
-            try expect(Fixture.refreshCalls == 1 && Fixture.usageCalls == 0, "Expected a single waiting OAuth request")
-            restarted.setPollingEnabled(false, for: .codex)
-            if phase == "resume-after-denied-get" {
-                Fixture.onDeniedUsage = {
-                    restarted.setPollingEnabled(true, for: .codex)
-                }
-            }
-            Fixture.releaseRefresh()
-            // The rotated file can become readable before the first poll has finished.
-            for _ in 0..<400 {
-                if await probe.completed == 1 { break }
-                try await Task.sleep(nanoseconds: 5_000_000)
-            }
-            Fixture.onDeniedUsage = nil
-            let completed = await probe.completed
-            try expect(completed == 1
-                       && Renewal$Codex.refreshToken(home.appendingPathComponent("auth.json")) == "synthetic-rotated"
-                       && Fixture.usageCalls == 0, "Pausing lost a rotated token or sent a follow-up usage request")
-        }
+        let refreshHeaders = codex ? Fixture.codexRefreshHeaders : Fixture.claudeRefreshHeaders
+        try expect(refreshHeaders["Accept-Language"] == "*" && refreshHeaders["User-Agent"] == "Notchlimits"
+                   && !Fixture.allowHTTPRetry, "The OAuth request sent extra metadata or allowed a retry")
+        let rotated = codex
+            ? Renewal$Codex.refreshToken(home.appendingPathComponent("auth.json"))
+            : AuthStorage$Claude.parse(Fixture.keychain)?.refreshToken
+        try expect(rotated == "synthetic-rotated", "The scheduled poll did not persist the new token")
 
-        if phase == "resume-after-denied-get" {
-            try expect(Provider$Codex.isPollingEnabled, "The rejected GET did not trigger resumption")
-        } else {
-            restarted.setPollingEnabled(true, for: .codex)
+        store.refreshAll()
+        try await waitForUsage(store, id: id, value: 84)
+        let usageHeaders = codex ? Fixture.codexUsageHeaders : Fixture.claudeUsageHeaders
+        let userAgent = codex ? "codex_cli_rs/0.0.0" : "claude-code/\(Fixture.cliVersion)"
+        try expect(Fixture.refreshCalls == 1 && Fixture.usageCalls == 2
+                   && usageHeaders["Accept-Language"] == "*" && usageHeaders["User-Agent"] == userAgent
+                   && usageHeaders["Authorization"]?.hasPrefix("Bearer ") == true,
+                   "The manual poll sent extra metadata or requested another token")
+        if codex {
+            try expect(usageHeaders["ChatGPT-Account-ID"] == "privacy", "Codex polled the wrong account")
         }
-        for _ in 0..<400 {
-            if restarted.columns.first(where: { $0.id == id })?.windows.first?.utilization == 12 { break }
-            Fixture.pollingTick?()
-            try await Task.sleep(nanoseconds: 5_000_000)
-        }
-        try await waitForUsage(restarted, id: id, value: 12)
-        try expect(Fixture.refreshCalls == 1 && Fixture.usageCalls == 1
-                   && Fixture.codexRefreshHeaders["Accept-Language"] == "*"
-                   && Fixture.codexRefreshHeaders["User-Agent"] == "Notchlimits"
-                   && Fixture.codexUsageHeaders["Accept-Language"] == "*"
-                   && Fixture.codexUsageHeaders["User-Agent"]?.hasPrefix("codex_cli_rs/") == true
-                   && Fixture.codexUsageHeaders["ChatGPT-Account-ID"] == "privacy",
-                   "Codex resumed with the wrong account, token, or request metadata")
     }
 
     @MainActor

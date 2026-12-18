@@ -15,7 +15,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private enum Setting: Int {
-        case telemetry, keepAwake, keepDisplayOn, loginItem, switchCLI, claudePolling, codexPolling, cliTelemetry
+        case telemetry, keepAwake, keepDisplayOn, loginItem, switchCLI, cliTelemetry
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -214,10 +214,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         switchCLI.toolTip = L.t("menu.switchCLI.help")
         switchCLI.view?.toolTip = switchCLI.toolTip
         menu.addItem(switchCLI)
-        menu.addItem(settingItem(L.t("menu.claudePolling"), .claudePolling,
-                                 state: Provider$Claude.isPollingEnabled ? .on : .off))
-        menu.addItem(settingItem(L.t("menu.codexPolling"), .codexPolling,
-                                 state: Provider$Codex.isPollingEnabled ? .on : .off))
         menu.addItem(settingItem(L.t("menu.cliTelemetry"), .cliTelemetry,
                                  state: UsageProcess.allowsOptionalTelemetry ? .on : .off))
         menu.addItem(.separator())
@@ -307,12 +303,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .switchCLI:
             CLISelection$Claude.isEnabled.toggle()
             enabled = CLISelection$Claude.isEnabled
-        case .claudePolling:
-            enabled = !Provider$Claude.isPollingEnabled
-            store.setPollingEnabled(enabled, for: .claude)
-        case .codexPolling:
-            enabled = !Provider$Codex.isPollingEnabled
-            store.setPollingEnabled(enabled, for: .codex)
         case .cliTelemetry:
             UsageProcess.allowsOptionalTelemetry.toggle()
             enabled = UsageProcess.allowsOptionalTelemetry

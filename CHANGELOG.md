@@ -2,8 +2,6 @@
 
 
 ## 1.6.0 - 17/12/2026
-- **ADDED** — Separate Claude and Codex polling controls pause automatic and manual usage requests and related
-  OAuth refreshes.
 - **ADDED** — Optional telemetry is off by default for the Kimi and Grok CLI processes that fetch usage. The setting
   allows those processes to follow their own telemetry preferences.
 - **CHANGED** — Claude and Codex requests omit system language preferences. OAuth requests use a Notchlimits

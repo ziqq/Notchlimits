@@ -6,11 +6,6 @@ import Foundation
 /// Bearer-токен из auth.json, идентификатор аккаунта отдельным заголовком
 /// и User-Agent вида codex_cli_rs/<версия>.
 struct Provider$Codex: UsageProvider {
-    static var isPollingEnabled: Bool {
-        get { UserDefaults.standard.object(forKey: "codexUsagePolling") as? Bool ?? true }
-        set { UserDefaults.standard.set(newValue, forKey: "codexUsagePolling") }
-    }
-
     private let endpoint = URL(string: "https://chatgpt.com/backend-api/wham/usage")!
 
     struct Auth {
@@ -26,7 +21,6 @@ struct Provider$Codex: UsageProvider {
     }
 
     func fetchValidated(_ account: DiscoveredAccount) async -> UsageFetchResult {
-        guard Self.isPollingEnabled else { return UsageFetchResult(outcome: .superseded) }
         return await fetchResult(account)
     }
 
@@ -113,13 +107,11 @@ struct Provider$Codex: UsageProvider {
             "Accept-Language": "*"
         ]
 
-        let response = await HTTPClient.shared.get(endpoint, headers: headers, shouldSend: { Self.isPollingEnabled })
+        let response = await HTTPClient.shared.get(endpoint, headers: headers)
         do {
             guard try AuthSwap$Codex.isCurrent(snapshot, columnID: columnID, home: home) else { return checked(.superseded) }
         } catch { return checked(.failure(error.localizedDescription)) }
         switch response {
-        case .failure(.notSent):
-            return checked(.superseded)
         case .failure(.transport(let message)):
             return checked(.failure(message))
 

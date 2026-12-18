@@ -83,7 +83,6 @@ private enum Fixture {
     static var managedCodex: [String: String] = [:]
     static var failKeychainSave = false
     static var refreshCalls = 0
-    static var onDeniedUsage: (@MainActor () -> Void)?
     static var lastAuthorization = ""
     static var cliVersion = "2.1.278"
     static var shell = "/bin/zsh"
@@ -842,11 +841,10 @@ func SecItemAdd(_ attributes: CFDictionary, _ result: UnsafeMutablePointer<CFTyp
 struct HTTPClient {
     static let shared = HTTPClient()
     struct Response { let status: Int; let data: Data; let retryAfter: TimeInterval? }
-    enum Failure: Error { case notSent, transport(String) }
+    enum Failure: Error { case transport(String) }
 
     func post(_ url: URL, headers: [String: String], json: [String: Any],
-              retry: Bool = true, shouldSend: () -> Bool = { true }) async -> Result<Response, Failure> {
-        guard shouldSend() else { return .failure(.notSent) }
+              retry: Bool = true) async -> Result<Response, Failure> {
         if url.host == "platform.claude.com" { Fixture.claudeRefreshHeaders = headers }
         if url.host == "auth.openai.com" { Fixture.codexRefreshHeaders = headers }
         // Freeze this response before announcing the request to concurrent tests.
@@ -913,12 +911,7 @@ struct HTTPClient {
         return .success(Response(status: 200, data: data, retryAfter: nil))
     }
 
-    func get(_ url: URL, headers: [String: String],
-             shouldSend: () -> Bool = { true }) async -> Result<Response, Failure> {
-        guard shouldSend() else {
-            await Fixture.onDeniedUsage?()
-            return .failure(.notSent)
-        }
+    func get(_ url: URL, headers: [String: String]) async -> Result<Response, Failure> {
         Fixture.lock.lock()
         if url.host == "api.anthropic.com" { Fixture.claudeUsageHeaders = headers }
         if url.host == "chatgpt.com" { Fixture.codexUsageHeaders = headers }
