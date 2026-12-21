@@ -1,6 +1,17 @@
 # Changelog
 
 
+## 1.6.0 - 21/12/2026
+- **ADDED** — Optional telemetry is off by default for the Kimi and Grok CLI processes that fetch usage. The setting
+  allows those processes to follow their own telemetry preferences.
+- **CHANGED** — Claude and Codex requests omit system language preferences. OAuth requests use a Notchlimits
+  user agent without the system networking and OS versions.
+- **FIXED** — Account renewal, switching and removal preserve the original credential owner and do not publish
+  usage or restore a backup under a replacement account.
+- **FIXED** — KIMI and GROK show “Usage unavailable” when a successful response contains no limits, and clear old
+  usage values. GROK reads account limits through `grok usage --json` on current CLI versions.
+
+
 ## 1.5.3 - 12/11/2026
 - **CHANGED**: The update dialog follows the system layout, with a leading icon and text and two equally wide buttons.
 - **FIXED**: GROK aligns its unavailable usage and reset rows with adjacent columns and shows an empty gray track.

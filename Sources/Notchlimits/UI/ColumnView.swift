@@ -124,6 +124,7 @@ struct ColumnView: View {
         switch status {
         case .reauth(let message): return (message, Theme.yellow.opacity(0.9))
         case .failed(let message): return (message, Theme.red.opacity(0.9))
+        case .unavailable: return (L.t("column.usageUnavailable"), Theme.tertiary)
         case .ok, .loading, .waiting: return nil
         }
     }
@@ -147,6 +148,10 @@ private struct PlaceholderView: View {
     var body: some View {
         if case .reauth(let message) = status {
             ReauthChip(title: message, action: onRelogin)
+        } else if status == .ok {
+            Text(L.t("column.usageUnavailable"))
+                .font(.system(size: 10.5))
+                .foregroundColor(Theme.tertiary)
         } else if let problem = ColumnView.problem(for: status) {
             Text(problem.message)
                 .font(.system(size: 10.5))
